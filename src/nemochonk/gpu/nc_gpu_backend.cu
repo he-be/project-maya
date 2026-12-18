@@ -37,6 +37,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
 #if defined(MAYA_USE_SYCL)
 static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_t * sizes, size_t count) {
     if (count == 0) { return; }
@@ -13893,6 +13895,7 @@ struct DevCtx {
 
 // flash-local: fill a RAM-tier expert buffer from the model file with unbuffered reads (O_DIRECT /
 // FILE_FLAG_NO_BUFFERING) so the copy does not also sit in the OS page cache; falls back to the mmap.
+static std::atomic<uint64_t> g_fill_direct_bytes{0}, g_fill_mmap_bytes{0};
 static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers::DirectFile * df, uint64_t file_off,
                                   size_t n) {
     if (df && df->is_open() && df->is_direct()) {
@@ -13900,7 +13903,7 @@ static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers
         const size_t piece = 64u << 20;
         const int nt = (int) std::min<size_t>(8, (n + piece - 1) / piece);
         if (nt <= 1) {
-            if (df->read_at(dst, n, file_off)) { return; }
+            if (df->read_at(dst, n, file_off)) { g_fill_direct_bytes += n; return; }
         } else {
             const size_t per = (n + (size_t) nt - 1) / (size_t) nt;
             std::atomic<bool> ok{true};
@@ -13913,9 +13916,10 @@ static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers
                 });
             }
             for (auto & t : th) { t.join(); }
-            if (ok.load()) { return; }
+            if (ok.load()) { g_fill_direct_bytes += n; return; }
         }
     }
+    g_fill_mmap_bytes += n;
     std::memcpy(dst, mmap_src, n);
 }
 
@@ -15671,12 +15675,16 @@ class cuda_backend final : public backend {
                                         copy_fns[X] = [&, X](int64_t j0, int64_t j1) {
                                             for (int64_t j = j0; j < j1; ++j) {
                                                 const uint32_t e = ord[n_vram + (uint32_t) j];
-                                                std::memcpy(l.up_ram_parts[X] + (size_t) j * (size_t) up_ps,
-                                                            l.h_up_src + (size_t) e * (size_t) l.up_stride + (size_t) X * (size_t) up_ps,
-                                                            (size_t) up_ps);
-                                                std::memcpy(l.dn_ram_parts[X] + (size_t) j * (size_t) dn_ps,
-                                                            l.h_dn_src + (size_t) e * (size_t) l.dn_stride + (size_t) X * (size_t) dn_ps,
-                                                            (size_t) dn_ps);
+                                                // flash-local: unbuffered reads instead of a memcpy from the mmap (on
+                                                // Windows the mapped pages would stay in the working set as a 2nd copy)
+                                                fill_from_file(l.up_ram_parts[X] + (size_t) j * (size_t) up_ps,
+                                                               l.h_up_src + (size_t) e * (size_t) l.up_stride + (size_t) X * (size_t) up_ps,
+                                                               l.up_df, l.up_file_off + (uint64_t) e * l.up_stride + (uint64_t) X * up_ps,
+                                                               (size_t) up_ps);
+                                                fill_from_file(l.dn_ram_parts[X] + (size_t) j * (size_t) dn_ps,
+                                                               l.h_dn_src + (size_t) e * (size_t) l.dn_stride + (size_t) X * (size_t) dn_ps,
+                                                               l.dn_df, l.dn_file_off + (uint64_t) e * l.dn_stride + (uint64_t) X * dn_ps,
+                                                               (size_t) dn_ps);
                                             }
                                         };
                                     }
@@ -17822,6 +17830,30 @@ class cuda_backend final : public backend {
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        {
+            // flash-local: how the RAM tier was filled, and what the process holds
+            std::string memline;
+#if defined(_WIN32)
+            // The weights read through the mmap for the VRAM uploads stay in the working set; take them out (they
+            // become standby pages the OS can reuse). VirtualUnlock on pages that are not locked does just that.
+            for (size_t p = 0; p < m.file().n_parts(); ++p) {
+                if (m.file().part_data(p) && m.file().part_size(p)) {
+                    VirtualUnlock(const_cast<uint8_t *>(m.file().part_data(p)), (SIZE_T) m.file().part_size(p));
+                }
+            }
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                                        sizeof(pmc))) {
+                memline = strf_(", working set %.1f GiB, private %.1f GiB", pmc.WorkingSetSize / 1073741824.0,
+                                pmc.PrivateUsage / 1073741824.0);
+            }
+#endif
+            std::fprintf(stderr, "maya-nemochonk: RAM tier fill: %.1f GiB unbuffered, %.1f GiB from the mmap%s\n",
+                         g_fill_direct_bytes.load() / 1073741824.0, g_fill_mmap_bytes.load() / 1073741824.0,
+                         memline.c_str());
+            std::fflush(stderr);
+        }
         split_init();
     }
 
