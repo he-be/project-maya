@@ -370,7 +370,10 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
                 l.hc_moe_read = &need_in(f, p + "hc_moe_read.weight", {S});
                 check_float_vector(*l.hc_moe_read, "tensor");
             }
-            l.ffn_pre_exp_norm = &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
+            // Mistral 5 Flash: its MTP MoE has no ffn_pre_exp_norm; the router, the latent down-projection and the
+            // routed experts read the ffn_norm output (after attention) there, as llama.cpp's build_mtp does
+            l.ffn_pre_exp_norm = is_mtp ? opt_in(f, p + "ffn_pre_exp_norm.weight", {E})
+                                        : &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
             l.ffn_gate_inp = &need_in(f, p + "ffn_gate_inp.weight", {E, hp.n_expert});
             l.ffn_exp_probs_b = &need_in(f, p + "exp_probs_b.bias", {hp.n_expert});
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
@@ -380,7 +383,7 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
-            check_float_vector(*l.ffn_pre_exp_norm, "tensor");
+            if (l.ffn_pre_exp_norm) { check_float_vector(*l.ffn_pre_exp_norm, "tensor"); }
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
         }
@@ -723,12 +726,6 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             own_mtp = true;
             if (hp.n_nextn != 1) {
                 own_why = "model declares " + std::to_string(hp.n_nextn) + " MTP blocks (only 1 is supported)";
-            } else if (!mistral && hp.n_ff_exp[hp.n_layer] &&
-                       f.tensor("blk." + std::to_string(hp.n_layer) + ".ffn_pre_exp_norm.weight") == nullptr) {
-                // Mistral 5 Flash (llama.cpp GGUF): its MTP MoE has no ffn_pre_exp_norm - llama.cpp feeds the experts
-                // the ffn_norm output there; not supported yet (local patch), the trunk runs without MTP
-                own_mtp = false;
-                own_why = "MTP block has no ffn_pre_exp_norm (Mistral 5 Flash layout, not supported yet)";
             } else if (!mistral) {
                 layer_tensors mtp_l;
                 load_sparse_and_ffn(f, hp, hp.n_layer, /*is_mtp=*/true, mtp_l);

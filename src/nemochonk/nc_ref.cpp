@@ -784,9 +784,14 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < T * F; ++i) { act[(size_t) i] = clamped_relu2f_(act[(size_t) i], 16.0f); }
                 matmul(l.ffn_down, act.data(), F, T, ffn_out.data(), E);
             } else {
-                std::vector<float> shortcut_norm((size_t) (T * E));
-                rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
-                moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                if (l.ffn_pre_exp_norm.empty()) {
+                    // Mistral 5 Flash MTP: no ffn_pre_exp_norm, the routed path reads the ffn_norm output too
+                    moe_forward(l, normed_ffn.data(), normed_ffn.data(), T, ffn_out.data());
+                } else {
+                    std::vector<float> shortcut_norm((size_t) (T * E));
+                    rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
+                    moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                }
             }
             for (int64_t i = 0; i < T * E; ++i) { res[(size_t) i] += ffn_out[(size_t) i]; }
         }
