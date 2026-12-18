@@ -9935,15 +9935,25 @@ __global__ void mqa_merge_256_kernel(const float * __restrict__ part_o, const fl
     out[(size_t) (t * H + h) * 256u + (size_t) d] = (gsum > 0.0f) ? (acc / gsum) : 0.0f;
 }
 
+// flash-local route bias (Xolotl's STRATA_RB_* for Maya): with tier != nullptr the selection key of expert e gets
+// rb_tier[tier[e]] added (0 VRAM, 1 RAM, 2 SSD); the mixing weights stay the unbiased sigmoid scores. pool > 0 limits the
+// choice to the exact top-pool (exact = the model's own key), protect > 0 always keeps the exact top-protect.
+struct NcRouteBias {
+    const uint8_t * tier = nullptr;
+    float rb[3] = {0.0f, 0.0f, 0.0f};
+    int pool = 0, protect = 0;
+};
+
 __global__ void router_topk_256_kernel(const float * __restrict__ logits, const float * __restrict__ bias, int n_exp,
                                        int k, int bias_logit, float scale, int32_t * __restrict__ ids,
-                                       float * __restrict__ wts) {
+                                       float * __restrict__ wts, NcRouteBias rbp = NcRouteBias{}) {
     nc_pdl_wait();
     nc_pdl_trigger();
     // 1 block of 256 threads per token; supports n_exp <= 512.
     __shared__ float   s_wk[8], s_ws[8];
     __shared__ int32_t s_wi[8];
     __shared__ int32_t s_best_id;
+    __shared__ int16_t s_rank[512];
     const int t    = (int) blockIdx.x;
     const int tid  = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -9967,6 +9977,54 @@ __global__ void router_topk_256_kernel(const float * __restrict__ logits, const 
         s1 = x >= 0.0f ? 1.0f / (1.0f + expf(-x)) : expf(x) / (1.0f + expf(x));
         k1 = (bias_logit ? x : s1) + bias[e1];
         if (isnan(k1)) { k1 = 3.402823466e+38f; }
+    }
+
+    if (rbp.tier) {
+        // exact ranks of the top max(pool, protect) by the model's own key
+        const int n_rank = max(rbp.pool, rbp.protect);
+        s_rank[tid] = 0x7fff;
+        s_rank[tid + 256] = 0x7fff;
+        __syncthreads();
+        float q0 = k0, q1 = k1;
+        for (int j = 0; j < n_rank; ++j) {
+            float   lk = q0;
+            int32_t li = (e0 < n_exp) ? e0 : 0x7fffffff;
+            if (e1 < n_exp && (li == 0x7fffffff || q1 > lk || (q1 == lk && e1 < li))) { lk = q1; li = e1; }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float   rk = __shfl_down_sync(0xffffffffu, lk, off);
+                const int32_t ri = __shfl_down_sync(0xffffffffu, li, off);
+                if (ri != 0x7fffffff && (li == 0x7fffffff || rk > lk || (rk == lk && ri < li))) { lk = rk; li = ri; }
+            }
+            if (lane == 0) { s_wk[warp] = lk; s_wi[warp] = li; }
+            __syncthreads();
+            if (warp == 0) {
+                float   bk = (lane < 8) ? s_wk[lane] : -3.402823466e+38f;
+                int32_t bi = (lane < 8) ? s_wi[lane] : 0x7fffffff;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    const float   rk = __shfl_down_sync(0xffffffffu, bk, off);
+                    const int32_t ri = __shfl_down_sync(0xffffffffu, bi, off);
+                    if (ri != 0x7fffffff && (bi == 0x7fffffff || rk > bk || (rk == bk && ri < bi))) { bk = rk; bi = ri; }
+                }
+                if (lane == 0) {
+                    s_best_id = bi;
+                    if (bi >= 0 && bi < 512) { s_rank[bi] = (int16_t) j; }
+                }
+            }
+            __syncthreads();
+            const int32_t best = s_best_id;
+            if (best == e0) { q0 = -3.402823466e+38f; }
+            else if (best == e1) { q1 = -3.402823466e+38f; }
+        }
+        auto adj = [&](int e, float key) -> float {
+            const int r = s_rank[e];
+            if (r < rbp.protect) { return 1.0e30f - (float) r; }
+            if (rbp.pool > 0 && r >= rbp.pool) { return -1.0e30f; }
+            return key + rbp.rb[min((int) rbp.tier[e], 2)];
+        };
+        if (e0 < n_exp) { k0 = adj(e0, k0); }
+        if (e1 < n_exp) { k1 = adj(e1, k1); }
     }
 
     float sum = 0.0f;
@@ -13979,6 +14037,15 @@ class cuda_backend final : public backend {
         n_layer_ = hp.n_layer;
         n_exp_ = hp.n_expert;
         k_ = hp.n_expert_used;
+        // flash-local: MAYA_NC_TOPK=n (< the model's) routes to fewer experts (changes the output)
+        if (const char * tk = std::getenv("MAYA_NC_TOPK"); tk && *tk) {
+            const int v = std::atoi(tk);
+            if (v >= 1 && (uint32_t) v < k_) {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TOPK: %u -> %d routed experts per token\n", k_, v);
+                k_ = (uint32_t) v;
+            }
+        }
+        rb_init();
         rms_eps_ = hp.rms_eps;
         ln_eps_ = hp.ln_eps;
         attn_scale_ = 1.0f / std::sqrt((float) D_);
@@ -19385,6 +19452,35 @@ class cuda_backend final : public backend {
     int64_t E_ = 0, S_ = 0, H_ = 0, D_ = 0, Vd_ = 0, Id_ = 0, Ih_ = 0, G_ = 0, K_ = 0, Vh_ = 0;
     int64_t GdpD_ = 0, GdpV_ = 0, R_ = 3, L_ = 0, Fx_ = 0, Fdense_ = 0;
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
+    // flash-local route bias (see NcRouteBias): MAYA_NC_RB="vram,ram,ssd" key offsets, MAYA_NC_RB_POOL, _PROTECT,
+    // applied when T <= MAYA_NC_RB_TMAX (default 16: decode and MTP verify; a large value also biases the prompt,
+    // for teacher-forcing measurements)
+    bool rb_on_ = false;
+    float rb_val_[3] = {0.0f, 0.0f, 0.0f};
+    int rb_pool_ = 0, rb_protect_ = 0, rb_tmax_ = 16;
+    void rb_init() {
+        const char * e = std::getenv("MAYA_NC_RB");
+        if (!e || !*e) { return; }
+        if (std::sscanf(e, "%f,%f,%f", &rb_val_[0], &rb_val_[1], &rb_val_[2]) < 1) { return; }
+        if (const char * v = std::getenv("MAYA_NC_RB_POOL")) { rb_pool_ = std::max(0, std::atoi(v)); }
+        if (const char * v = std::getenv("MAYA_NC_RB_PROTECT")) { rb_protect_ = std::max(0, std::atoi(v)); }
+        if (const char * v = std::getenv("MAYA_NC_RB_TMAX")) { rb_tmax_ = std::max(0, std::atoi(v)); }
+        if (rb_pool_ > 0 && rb_pool_ < (int) k_) { rb_pool_ = (int) k_; }
+        rb_pool_ = std::min(rb_pool_, 512);
+        rb_protect_ = std::min(rb_protect_, (int) k_);
+        rb_on_ = true;
+        std::fprintf(stderr, "maya-nemochonk: route bias: VRAM %+.3f RAM %+.3f SSD %+.3f, pool %d, protect %d, T <= %d\n",
+                     rb_val_[0], rb_val_[1], rb_val_[2], rb_pool_, rb_protect_, rb_tmax_);
+    }
+    NcRouteBias rb_for(const LayerGpu & l, int T) const {
+        NcRouteBias r;
+        if (!rb_on_ || !l.exp_tier_d || T > rb_tmax_ || n_exp_ > 512) { return r; }
+        r.tier = l.exp_tier_d;
+        for (int i = 0; i < 3; ++i) { r.rb[i] = rb_val_[i]; }
+        r.pool = rb_pool_;
+        r.protect = rb_protect_;
+        return r;
+    }
     float rms_eps_ = 0, ln_eps_ = 0, attn_scale_ = 0, idx_scale_ = 0;
     int kv_mode_ = 0;
     std::string kv_str_;
@@ -22134,7 +22230,8 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts,
+                                                      rb_for(l, T));
         } else {
             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
@@ -22400,7 +22497,8 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, w.ov_rids, w.ov_rwts);
+                                                      m_.hp.expert_weights_scale, w.ov_rids, w.ov_rwts,
+                                                      rb_for(l, T));
         } else {
             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
@@ -22822,7 +22920,8 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts,
+                                                      rb_for(l, T));
         } else {
             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
@@ -25648,7 +25747,8 @@ class cuda_backend final : public backend {
         if (n_exp_ <= 512) {
             router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts,
+                                                      rb_for(l, T));
         } else {
             router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
