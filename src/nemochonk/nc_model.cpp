@@ -7,6 +7,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -871,6 +872,49 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         if (opt.require_mtp) {
             throw error(path + ": MTP drafting was requested, but " + why);
         }
+    }
+    // flash-local: keep only trunk layers [lo, hi) for a network layer split (MAYA_NC_LAYER_RANGE=lo:hi).
+    // The MTP block is dropped (it would need the last layer's hidden state on the first process).
+    if (const char * rng = std::getenv("MAYA_NC_LAYER_RANGE"); rng && *rng) {
+        unsigned lo = 0, hi = 0;
+        if (std::sscanf(rng, "%u:%u", &lo, &hi) != 2 || lo >= hi || hi > hp.n_layer) {
+            throw error(std::string("MAYA_NC_LAYER_RANGE: expected lo:hi within the ") + std::to_string(hp.n_layer) +
+                        " trunk layers, got " + rng);
+        }
+        const uint32_t total = hp.n_layer;
+        std::vector<layer_tensors> keep(m->layers.begin() + lo, m->layers.begin() + hi);
+        auto slice = [&](std::vector<uint32_t> & v) {
+            std::vector<uint32_t> s(v.begin() + lo, v.begin() + hi);
+            v.swap(s);
+        };
+        slice(hp.head_count_kv);
+        slice(hp.n_ff);
+        slice(hp.n_ff_exp);
+        m->layers.swap(keep);
+        hp.n_layer = hi - lo;
+        hp.n_nextn = 0;
+        hp.n_layer_all = hp.n_layer;
+        hp.split_lo = lo;
+        hp.split_hi = hi;
+        hp.split_total = total;
+        if (m->mtp_ok_) { m->mtp_note_ = "MTP off: layer range " + std::string(rng); }
+        m->mtp_ok_ = false;
+        uint64_t bytes = 0;
+        auto add = [&](const gguf_tensor * t) { if (t) { bytes += t->nbytes; } };
+        for (const layer_tensors & l : m->layers) {
+            for (const gguf_tensor * t : {l.attn_norm, l.hc_attn_read, l.hc_attn_write, l.hc_attn_mix, l.wq, l.wk, l.wv,
+                                          l.wo, l.wgate, l.ssm_conv1d, l.ssm_alpha, l.ssm_beta, l.ssm_a, l.ssm_dt,
+                                          l.ssm_norm, l.idx_q_norm_w, l.idx_q_norm_b, l.idx_k_norm_w, l.idx_k_norm_b,
+                                          l.idx_q_b, l.idx_k, l.idx_proj, l.ffn_norm, l.hc_ffn_read, l.hc_ffn_write,
+                                          l.hc_ffn_mix, l.ffn_up, l.ffn_down, l.hc_moe_read, l.ffn_pre_exp_norm,
+                                          l.ffn_gate_inp, l.ffn_exp_probs_b, l.ffn_latent_down, l.ffn_latent_up,
+                                          l.ffn_routed_norm, l.ffn_up_exps, l.ffn_down_exps, l.ffn_up_shexp,
+                                          l.ffn_down_shexp}) {
+                add(t);
+            }
+        }
+        add(m->token_embd); add(m->output); add(m->output_norm); add(m->hc_head_read);
+        m->data_bytes_ = bytes;
     }
     return m;
 }

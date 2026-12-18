@@ -383,6 +383,12 @@ class backend {
         out.clear();
         return false;
     }
+
+    // flash-local: run as the back of a network layer split (connect to the front at host:port and serve it).
+    virtual void split_back_serve(const std::string & hostport) {
+        (void) hostport;
+        throw error("this backend cannot be the back of a network layer split");
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------

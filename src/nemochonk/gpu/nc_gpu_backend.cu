@@ -11,6 +11,7 @@
 #include "nc_iq_gpu.h"
 #include "nc_mixed_plan.h"
 #include "nc_model.h"
+#include "nc_net.h"
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
 #include "nc_tiers.h"
@@ -17776,9 +17777,18 @@ class cuda_backend final : public backend {
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        split_init();
     }
 
     ~cuda_backend() override {
+        if (net_) {
+            try {
+                net::msg_head h;
+                h.op = (uint32_t) net::op::bye;
+                net_->send_all(&h, sizeof(h));
+            } catch (...) {
+            }
+        }
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -17984,11 +17994,21 @@ class cuda_backend final : public backend {
         while (id < (int32_t) seqs_.size() && seqs_[(size_t) id]) { ++id; }
         if (id == (int32_t) seqs_.size()) { seqs_.emplace_back(); }
         seqs_[(size_t) id] = std::move(s);
+        seqs_[(size_t) id]->id = id;
         live_.push_back(id);
+        if (net_) {
+            try {
+                net_call(net::op::seq_new, id);
+            } catch (...) {
+                seq_free(id);
+                throw;
+            }
+        }
         return id;
     }
     void seq_free(int32_t seq) override {
         need(seq);
+        if (net_) { net_call(net::op::seq_free, seq); }
         const SeqGpu * sp = seqs_[(size_t) seq].get();
         for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
             if (it->first.seq == sp) {
@@ -18082,6 +18102,7 @@ class cuda_backend final : public backend {
     }
     void seq_clear(int32_t seq) override {
         need(seq);
+        if (net_) { net_call(net::op::seq_clear, seq); }
         drain_mixed_helper_if_needed();
         SeqGpu & s = *seqs_[(size_t) seq];
         s.len = 0;
@@ -18115,6 +18136,7 @@ class cuda_backend final : public backend {
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
+        if (net_) { net_call(net::op::seq_copy, src, dst); }
         b.len = a.len;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
             const auto & ga = a.gdp[i];
@@ -18309,6 +18331,7 @@ class cuda_backend final : public backend {
         if (keep_len <= st.vw_len0 || keep_len > st.vw_len0 + st.vw_n) {
             throw error("window_keep: keep length outside active verify window");
         }
+        if (net_) { net_call(net::op::window_keep, seq, 0, 0, keep_len); }
         if (keep_len == st.len) { return; }
         const int keep_idx = (int) (keep_len - st.vw_len0 - 1);
         if (!st.mtp_pend_toks.empty() && (size_t) (keep_idx + 1) < st.mtp_pend_toks.size()) {
@@ -18389,16 +18412,21 @@ class cuda_backend final : public backend {
             else { flush_mtp_pipe(st); }
         }
         if (st.len <= 0) { throw error("a restore point needs a sequence that holds inputs"); }
+        if (net_) { net_call(net::op::rp_take, seq, next_rp_); }
         RpData & d = rps_[next_rp_];
         d.pos = st.len;
         d.bytes = serialize_fixed(st);
         return restore_point{next_rp_++, st.len, (uint64_t) d.bytes.size()};
     }
-    void rp_free(int32_t rp) override { rps_.erase(rp); }
+    void rp_free(int32_t rp) override {
+        if (net_ && rps_.count(rp)) { net_call(net::op::rp_free, 0, rp); }
+        rps_.erase(rp);
+    }
     void seq_restore(int32_t seq, int32_t rp) override {
         need(seq);
         const auto it = rps_.find(rp);
         if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        if (net_) { net_call(net::op::seq_restore, seq, rp); }
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len < it->second.pos) {
             throw error(strf_("restore point %d is at %lld, the sequence holds %lld inputs", rp,
@@ -18698,8 +18726,221 @@ class cuda_backend final : public backend {
 #endif
     }
 
+    // ---- flash-local: network layer split ---------------------------------------------------------------------
+    // The front (layers [0, cut), embedding and head) mirrors every state change to the back (layers [cut, n)) and
+    // sends the wide-residual streams across after its last layer; the back runs its layers and sends them back.
+
+    void split_init() {
+        const hparams & hp = m_.hp;
+        const char * listen = std::getenv("MAYA_NC_SPLIT_LISTEN");
+        if (hp.split_total == 0) {
+            if (listen && *listen) { throw error("MAYA_NC_SPLIT_LISTEN needs MAYA_NC_LAYER_RANGE"); }
+            return;
+        }
+        if (tp_) { throw error("network layer split: tensor parallel is not supported"); }
+        if (!hp.split_first()) { return; }  // a back: split_back_serve() connects
+        if (hp.split_last()) { return; }
+        if (!listen || !*listen) {
+            throw error("MAYA_NC_LAYER_RANGE holds only the first layers; set MAYA_NC_SPLIT_LISTEN=<port>");
+        }
+        net_.reset(new net::channel());
+        std::fprintf(stderr, "maya-nemochonk: split front (layers %u-%u of %u): waiting for the back on port %s\n",
+                     hp.split_lo, hp.split_hi - 1, hp.split_total, listen);
+        std::fflush(stderr);
+        net_->accept_one(std::atoi(listen));
+        net::hello_body mine = split_hello(), theirs;
+        net_->send_all(&mine, sizeof(mine));
+        net_->recv_all(&theirs, sizeof(theirs));
+        if (theirs.split_lo != mine.split_hi || theirs.split_hi != mine.split_total ||
+            theirs.split_total != mine.split_total || theirs.n_embd != mine.n_embd ||
+            theirs.hc_mult != mine.hc_mult) {
+            throw error(strf_("network layer split: the back holds layers %u-%u of %u (E %u), this front %u-%u of %u",
+                              theirs.split_lo, theirs.split_hi - 1, theirs.split_total, theirs.n_embd,
+                              mine.split_lo, mine.split_hi - 1, mine.split_total));
+        }
+        std::fprintf(stderr, "maya-nemochonk: split front: back %s connected (layers %u-%u)\n",
+                     net_->peer().c_str(), theirs.split_lo, theirs.split_hi - 1);
+        std::fflush(stderr);
+        info_.description += strf_(" [split front: layers %u-%u here, %u-%u on %s]", mine.split_lo,
+                                   mine.split_hi - 1, theirs.split_lo, theirs.split_hi - 1, net_->peer().c_str());
+    }
+
+    net::hello_body split_hello() const {
+        net::hello_body h;
+        h.split_lo = m_.hp.split_lo;
+        h.split_hi = m_.hp.split_hi;
+        h.split_total = m_.hp.split_total;
+        h.n_embd = (uint32_t) E_;
+        h.hc_mult = (uint32_t) S_;
+        h.n_vocab = m_.hp.n_vocab;
+        h.batch_max = (uint32_t) batch_max_;
+        return h;
+    }
+
+    // Front: one request, one reply. out (out_n bytes) receives the reply payload.
+    void net_call(net::op o, int32_t a, int32_t b = 0, int32_t c = 0, int64_t pos = 0, const void * pay = nullptr,
+                  uint64_t n = 0, void * out = nullptr, uint64_t out_n = 0) {
+        net::msg_head h;
+        h.op = (uint32_t) o;
+        h.a = a;
+        h.b = b;
+        h.c = c;
+        h.pos = pos;
+        h.n = n;
+        net_->send_all(&h, sizeof(h));
+        if (n) { net_->send_all(pay, (size_t) n); }
+        net::reply_head r;
+        net_->recv_all(&r, sizeof(r));
+        if (r.status != 0) {
+            std::string msg((size_t) r.n, '\0');
+            if (r.n) { net_->recv_all(&msg[0], (size_t) r.n); }
+            throw error("split back: " + msg);
+        }
+        if (r.n != out_n) {
+            throw error(strf_("split back: reply of %llu bytes, expected %llu", (unsigned long long) r.n,
+                              (unsigned long long) out_n));
+        }
+        if (out_n) { net_->recv_all(out, (size_t) out_n); }
+    }
+
+    void split_back_serve(const std::string & hostport) override {
+        const hparams & hp = m_.hp;
+        if (hp.split_total == 0 || hp.split_first()) {
+            throw error("the back of a network layer split needs MAYA_NC_LAYER_RANGE=<cut>:<n>");
+        }
+        net::channel ch;
+        std::fprintf(stderr, "maya-nemochonk: split back (layers %u-%u of %u): connecting to %s\n", hp.split_lo,
+                     hp.split_hi - 1, hp.split_total, hostport.c_str());
+        std::fflush(stderr);
+        ch.connect_to(hostport);
+        net::hello_body mine = split_hello(), theirs;
+        ch.recv_all(&theirs, sizeof(theirs));
+        ch.send_all(&mine, sizeof(mine));
+        if (theirs.split_hi != mine.split_lo || theirs.split_total != mine.split_total ||
+            theirs.n_embd != mine.n_embd || theirs.hc_mult != mine.hc_mult) {
+            throw error(strf_("the front holds layers %u-%u of %u; this back %u-%u", theirs.split_lo,
+                              theirs.split_hi - 1, theirs.split_total, mine.split_lo, mine.split_hi - 1));
+        }
+        std::fprintf(stderr, "maya-nemochonk: split back: connected to the front (layers %u-%u)\n", theirs.split_lo,
+                     theirs.split_hi - 1);
+        std::fflush(stderr);
+        std::map<int32_t, int32_t> rp_map;  // the front's restore point id -> ours
+        std::vector<float> in, out;
+        const bool trace = env_flag("MAYA_NC_SPLIT_TRACE") != 0;
+        for (;;) {
+            net::msg_head h;
+            ch.recv_all(&h, sizeof(h));
+            if (h.n) {
+                in.resize((size_t) ((h.n + 3) / 4));
+                ch.recv_all(in.data(), (size_t) h.n);
+            }
+            const auto op = (net::op) h.op;
+            if (op == net::op::bye) { return; }
+            net::reply_head r;
+            const float * reply = nullptr;
+            std::string err;
+            try {
+                switch (op) {
+                    case net::op::seq_new: {
+                        const int32_t id = seq_new();
+                        if (id != h.a) {
+                            seq_free(id);
+                            throw error(strf_("seq_new gave %d, the front has %d", id, h.a));
+                        }
+                        break;
+                    }
+                    case net::op::seq_free: seq_free(h.a); break;
+                    case net::op::seq_clear: seq_clear(h.a); break;
+                    case net::op::seq_copy: seq_copy(h.a, h.b); break;
+                    case net::op::rp_take: {
+                        const restore_point p = rp_take(h.a);
+                        auto it = rp_map.find(h.b);
+                        if (it != rp_map.end()) { rp_free(it->second); }
+                        rp_map[h.b] = p.id;
+                        break;
+                    }
+                    case net::op::rp_free: {
+                        auto it = rp_map.find(h.b);
+                        if (it != rp_map.end()) { rp_free(it->second); rp_map.erase(it); }
+                        break;
+                    }
+                    case net::op::seq_restore: {
+                        auto it = rp_map.find(h.b);
+                        if (it == rp_map.end()) { throw error(strf_("no restore point %d", h.b)); }
+                        seq_restore(h.a, it->second);
+                        break;
+                    }
+                    case net::op::window_keep: window_keep(h.a, h.pos); break;
+                    case net::op::run: {
+                        need(h.a);
+                        SeqGpu & st = *seqs_[(size_t) h.a];
+                        const int T = h.b;
+                        const size_t row = (size_t) S_ * E_;
+                        if (T <= 0 || h.n != (uint64_t) T * row * sizeof(float)) { throw error("run: bad payload size"); }
+                        if (st.len != h.pos) {
+                            throw error(strf_("run: sequence %d holds %lld inputs, the front is at %lld", h.a,
+                                              (long long) st.len, (long long) h.pos));
+                        }
+                        if (h.pos + T > n_ctx_) { throw error("run: past the context"); }
+                        out.resize((size_t) T * row);
+                        const bool save_vw = (h.c & 1) != 0;
+                        if (save_vw && T > batch_max_) { throw error("run: verify window larger than a batch"); }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int done = 0; done < T;) {
+                            const int tb = std::min(T - done, batch_max_);
+                            net_in_ = in.data() + (size_t) done * row;
+                            net_out_ = out.data() + (size_t) done * row;
+                            if (save_vw) { st.vw_len0 = st.len; st.vw_n = tb; }
+                            try {
+                                run_tokens_batch(st, nullptr, nullptr, tb, logits_mode::none, logits_tmp_, save_vw,
+                                                 nullptr, false);
+                            } catch (...) {
+                                net_in_ = nullptr;
+                                net_out_ = nullptr;
+                                throw;
+                            }
+                            net_in_ = nullptr;
+                            net_out_ = nullptr;
+                            if (save_vw) { st.vw_active = true; }
+                            counters_.inputs += (uint64_t) tb;
+                            done += tb;
+                        }
+                        sync_exp_stats();
+                        if (trace) {
+                            std::fprintf(stderr, "split back: seq %d pos %lld T %d %.2f ms\n", h.a, (long long) h.pos,
+                                         T, std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t0).count());
+                        }
+                        reply = out.data();
+                        r.n = (uint64_t) T * row * sizeof(float);
+                        break;
+                    }
+                    default: throw error(strf_("unknown request %u", h.op));
+                }
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
+            if (!err.empty()) {
+                std::fprintf(stderr, "maya-nemochonk: split back: request %u failed: %s\n", h.op, err.c_str());
+                std::fflush(stderr);
+                r.status = 1;
+                r.n = err.size();
+                ch.send_all(&r, sizeof(r));
+                ch.send_all(err.data(), err.size());
+                continue;
+            }
+            ch.send_all(&r, sizeof(r));
+            if (r.n) { ch.send_all(reply, (size_t) r.n); }
+        }
+    }
+
   private:
+    std::unique_ptr<net::channel> net_;  // front: the connection to the back
+    const float * net_in_ = nullptr;     // back: the streams to start from (run_tokens_batch skips the embedding)
+    float * net_out_ = nullptr;          // back: where the streams after the last layer go
+
     struct SeqGpu {
+        int32_t id = -1;
         int64_t len = 0;
         struct GdpSt { int di = 0; float * conv_hist = nullptr; float * s = nullptr; size_t conv_bytes = 0, s_bytes = 0; };
         struct KvSt { int di = 0; uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr; int64_t n = 0; };
@@ -26498,7 +26739,8 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
+        const bool split_net = (net_ != nullptr) || (net_in_ != nullptr);
+        const bool can_graph = graph_on && !split_net && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
                                (!promote_enabled_) && (devs_[0].sdma_slots == 0) &&
@@ -26506,7 +26748,7 @@ class cuda_backend final : public backend {
                                (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         const bool use_pipe_graph = can_graph && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
-        const bool use_mixed_graph = mixed_graph_on_ && !capturing && mixed_helper_ && mixed_flag_sync_ &&
+        const bool use_mixed_graph = mixed_graph_on_ && !split_net && !capturing && mixed_helper_ && mixed_flag_sync_ &&
                                      (n_lead_devs_ == 1) && (embd == nullptr) && (!any_ssd_) &&
                                      !(any_ram_ && cpu_moe_) && (!token_embd_on_host_) && (!use_vram_stage_) &&
                                      (!promote_enabled_) && (T <= kVerifyWindow) &&
@@ -26723,7 +26965,10 @@ class cuda_backend final : public backend {
             {
                 DevCtx & d = devs_[0];
                 cudaSetDevice(d.runtime);
-                if (embd) {
+                if (net_in_) {
+                    std::memcpy(h_streams_, net_in_, stream_bytes);
+                    NCCK(cudaMemcpyAsync(d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, st0));
+                } else if (embd) {
                     NCCK(cudaMemcpyAsync(d.ws.x, embd, (size_t) T * (size_t) E_ * sizeof(float),
                                          cudaMemcpyHostToDevice, st0));
                     embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
@@ -26797,6 +27042,23 @@ class cuda_backend final : public backend {
                 const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                 run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
                           use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
+            }
+            if (net_ || net_out_) {
+                // split: bring the streams after this process's last layer to the host
+                const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
+                cudaSetDevice(devs_[(size_t) cur_di].runtime);
+                NCCK(cudaMemcpyAsync(h_streams_, devs_[(size_t) cur_di].ws.streams, stream_bytes,
+                                     cudaMemcpyDeviceToHost, cur_st));
+                NCCK(cudaStreamSynchronize(cur_st));
+                if (net_out_) {
+                    std::memcpy(net_out_, h_streams_, stream_bytes);
+                } else {
+                    // front: the back runs the remaining layers; its streams come back for the head
+                    net_call(net::op::run, st.id, T, save_vw ? 1 : 0, pos0, h_streams_, stream_bytes, h_streams_,
+                             stream_bytes);
+                    NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes,
+                                         cudaMemcpyHostToDevice, cur_st));
+                }
             }
             st.len = pos0 + T;
         }

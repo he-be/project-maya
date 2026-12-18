@@ -56,6 +56,14 @@ struct hparams {
 
     uint32_t hc_mult = 0;
 
+    // flash-local network layer split: this process holds trunk layers [split_lo, split_hi) of split_total
+    // (MAYA_NC_LAYER_RANGE=lo:hi). split_total == 0 means the whole model.
+    uint32_t split_lo = 0;
+    uint32_t split_hi = 0;
+    uint32_t split_total = 0;
+    bool split_first() const { return split_total == 0 || split_lo == 0; }
+    bool split_last() const { return split_total == 0 || split_hi == split_total; }
+
     std::vector<uint32_t> head_count_kv;  // per layer
     std::vector<uint32_t> n_ff;           // per layer (dense)
     std::vector<uint32_t> n_ff_exp;       // per layer (MoE)

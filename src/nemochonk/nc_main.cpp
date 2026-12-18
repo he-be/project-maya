@@ -731,6 +731,17 @@ int run(int argc, char ** argv) {
     say(strf("maya-nemochonk: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
 
+    // flash-local: the back of a network layer split serves the front's requests until it says bye.
+    if (const char * back = std::getenv("MAYA_NC_SPLIT_CONNECT"); back && *back) {
+        try {
+            be->split_back_serve(back);
+        } catch (const std::exception & e) {
+            return fail(std::string("split back: ") + e.what(), 1);
+        }
+        say("maya-nemochonk: split back: the front closed the connection");
+        return 0;
+    }
+
     std::shared_ptr<nc::mmproj> vision_proj;
     std::string                 vision_off;
     std::vector<float>          img_break_embd, img_end_embd;
