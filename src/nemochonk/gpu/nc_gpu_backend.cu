@@ -19162,6 +19162,9 @@ class cuda_backend final : public backend {
         }
         if (!m_.files().empty()) {
             profile_path_ = m_.files()[0] + ".nc_eprof";
+            if (m_.hp.split_total != 0) {  // flash-local: one profile per layer range
+                profile_path_ += strf_(".L%u-%u", m_.hp.split_lo, m_.hp.split_hi);
+            }
         }
     }
 
