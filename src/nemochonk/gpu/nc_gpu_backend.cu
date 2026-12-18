@@ -13895,6 +13895,13 @@ struct DevCtx {
 
 // flash-local: fill a RAM-tier expert buffer from the model file with unbuffered reads (O_DIRECT /
 // FILE_FLAG_NO_BUFFERING) so the copy does not also sit in the OS page cache; falls back to the mmap.
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// flash-local: MAYA_NC_GPU_KEEPWARM - one block that spins `cycles` SM clocks (see keepwarm_init)
+__global__ void nc_gpu_spin_kernel(long long cycles) {
+    const long long t0 = clock64();
+    while (clock64() - t0 < cycles) {}
+}
+#endif
 static std::atomic<uint64_t> g_fill_direct_bytes{0}, g_fill_mmap_bytes{0};
 static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers::DirectFile * df, uint64_t file_off,
                                   size_t n) {
@@ -17858,7 +17865,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        if (net_) {
+        if (net_ && !fake_) {
             try {
                 net::msg_head h;
                 h.op = (uint32_t) net::op::bye;
@@ -17866,6 +17873,8 @@ class cuda_backend final : public backend {
             } catch (...) {
             }
         }
+        if (rec_) { std::fclose(rec_); rec_ = nullptr; }
+        if (fake_) { std::fclose(fake_); fake_ = nullptr; }
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -18806,26 +18815,57 @@ class cuda_backend final : public backend {
     // ---- flash-local: network layer split ---------------------------------------------------------------------
     // The front (layers [0, cut), embedding and head) mirrors every state change to the back (layers [cut, n)) and
     // sends the wide-residual streams across after its last layer; the back runs its layers and sends them back.
+    //
+    // Record and replay (after Xolotl's STRATA_SPLIT_RECORD / REPLAY):
+    //   front MAYA_NC_SPLIT_RECORD=<file>     every request, its payload, the back's reply and the round trip go to file
+    //   back  MAYA_NC_SPLIT_REPLAY=<file>     the back runs the recorded requests alone (no front), prints its timings
+    //                                         and how far its outputs are from the recorded ones; _LOOPS=n repeats
+    //   front MAYA_NC_SPLIT_FAKE_BACK=<file>  the front answers itself from the record (no back): same --tokens input,
+    //                                         the front's time alone
+    // File: "NCREC1\0\0", hello_body front, hello_body back, then per request: msg_head, payload, reply_head, reply
+    // payload, int64 round-trip ns (as the front saw it).
+
+    static constexpr char kRecMagic[8] = {'N', 'C', 'R', 'E', 'C', '1', 0, 0};
 
     void split_init() {
         const hparams & hp = m_.hp;
+        keepwarm_init();
         const char * listen = std::getenv("MAYA_NC_SPLIT_LISTEN");
+        const char * fake = std::getenv("MAYA_NC_SPLIT_FAKE_BACK");
         if (hp.split_total == 0) {
-            if (listen && *listen) { throw error("MAYA_NC_SPLIT_LISTEN needs MAYA_NC_LAYER_RANGE"); }
+            if ((listen && *listen) || (fake && *fake)) { throw error("MAYA_NC_SPLIT_LISTEN / _FAKE_BACK need MAYA_NC_LAYER_RANGE"); }
             return;
         }
         if (tp_) { throw error("network layer split: tensor parallel is not supported"); }
         if (!hp.split_first()) { return; }  // a back: split_back_serve() connects
         if (hp.split_last()) { return; }
+        net_.reset(new net::channel());
+        net::hello_body mine = split_hello(), theirs;
+        if (fake && *fake) {
+            fake_ = std::fopen(fake, "rb");
+            if (!fake_) { throw error(std::string("MAYA_NC_SPLIT_FAKE_BACK: cannot open ") + fake); }
+            char mg[8];
+            net::hello_body rf;
+            if (std::fread(mg, 8, 1, fake_) != 1 || std::memcmp(mg, kRecMagic, 8) != 0 ||
+                std::fread(&rf, sizeof(rf), 1, fake_) != 1 || std::fread(&theirs, sizeof(theirs), 1, fake_) != 1) {
+                throw error(std::string("MAYA_NC_SPLIT_FAKE_BACK: not a split record: ") + fake);
+            }
+            if (rf.split_lo != mine.split_lo || rf.split_hi != mine.split_hi || rf.split_total != mine.split_total) {
+                throw error(strf_("MAYA_NC_SPLIT_FAKE_BACK: recorded with front layers %u-%u, this front %u-%u",
+                                  rf.split_lo, rf.split_hi - 1, mine.split_lo, mine.split_hi - 1));
+            }
+            std::fprintf(stderr, "maya-nemochonk: split front: answering from the record %s (no back)\n", fake);
+            info_.description += strf_(" [split front: layers %u-%u, back replayed from a record]", mine.split_lo,
+                                       mine.split_hi - 1);
+            return;
+        }
         if (!listen || !*listen) {
             throw error("MAYA_NC_LAYER_RANGE holds only the first layers; set MAYA_NC_SPLIT_LISTEN=<port>");
         }
-        net_.reset(new net::channel());
         std::fprintf(stderr, "maya-nemochonk: split front (layers %u-%u of %u): waiting for the back on port %s\n",
                      hp.split_lo, hp.split_hi - 1, hp.split_total, listen);
         std::fflush(stderr);
         net_->accept_one(std::atoi(listen));
-        net::hello_body mine = split_hello(), theirs;
         net_->send_all(&mine, sizeof(mine));
         net_->recv_all(&theirs, sizeof(theirs));
         if (theirs.split_lo != mine.split_hi || theirs.split_hi != mine.split_total ||
@@ -18840,6 +18880,41 @@ class cuda_backend final : public backend {
         std::fflush(stderr);
         info_.description += strf_(" [split front: layers %u-%u here, %u-%u on %s]", mine.split_lo,
                                    mine.split_hi - 1, theirs.split_lo, theirs.split_hi - 1, net_->peer().c_str());
+        if (const char * rec = std::getenv("MAYA_NC_SPLIT_RECORD"); rec && *rec) {
+            rec_ = std::fopen(rec, "wb");
+            if (!rec_) { throw error(std::string("MAYA_NC_SPLIT_RECORD: cannot write ") + rec); }
+            std::fwrite(kRecMagic, 8, 1, rec_);
+            std::fwrite(&mine, sizeof(mine), 1, rec_);
+            std::fwrite(&theirs, sizeof(theirs), 1, rec_);
+            std::fprintf(stderr, "maya-nemochonk: split front: recording to %s\n", rec);
+        }
+    }
+
+    // MAYA_NC_GPU_KEEPWARM=<cycles> (opt-in, e.g. 300000; after Xolotl's STRATA_GPU_KEEPWARM): one 32-thread block
+    // spinning on the lowest-priority stream of each card, in this process, so a bursty decode (the GPU waits on the
+    // CPU's experts) does not drop the memory clock (Windows RTX 5080: P3/P5 vs P1, dense -55% measured in Xolotl).
+    void keepwarm_init() {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        const char * kw = std::getenv("MAYA_NC_GPU_KEEPWARM");
+        if (!kw || std::atoll(kw) <= 0) { return; }
+        const long long cyc = std::atoll(kw);
+        for (const DevCtx & d : devs_) {
+            const int dev = d.runtime;
+            std::thread([cyc, dev] {
+                cudaSetDevice(dev);
+                int lo = 0, hi = 0;
+                cudaDeviceGetStreamPriorityRange(&lo, &hi);  // lo = the least priority
+                cudaStream_t s = nullptr;
+                if (cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, lo) != cudaSuccess) { return; }
+                for (;;) {
+                    for (int i = 0; i < 4; ++i) { nc_gpu_spin_kernel<<<1, 32, 0, s>>>(cyc); }
+                    if (cudaStreamSynchronize(s) != cudaSuccess) { return; }
+                }
+            }).detach();
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_GPU_KEEPWARM: one block spinning %lld cycles on device %d\n",
+                         cyc, dev);
+        }
+#endif
     }
 
     net::hello_body split_hello() const {
@@ -18864,26 +18939,160 @@ class cuda_backend final : public backend {
         h.c = c;
         h.pos = pos;
         h.n = n;
+        net::reply_head r;
+        std::string msg;
+        if (fake_) {
+            // answer from the record: the same request must come next
+            net::msg_head rh;
+            if (std::fread(&rh, sizeof(rh), 1, fake_) != 1) { throw error("split record: no more requests"); }
+            if (rh.op != h.op || rh.a != h.a || rh.b != h.b || rh.pos != h.pos || rh.n != h.n) {
+                throw error(strf_("split record: request %u (%d,%d,%lld,%llu) recorded, %u (%d,%d,%lld,%llu) made",
+                                  rh.op, rh.a, rh.b, (long long) rh.pos, (unsigned long long) rh.n, h.op, h.a, h.b,
+                                  (long long) h.pos, (unsigned long long) h.n));
+            }
+            if (rh.n && fskip(fake_, rh.n) != 0) { throw error("split record: truncated"); }
+            if (std::fread(&r, sizeof(r), 1, fake_) != 1) { throw error("split record: truncated"); }
+            if (r.status != 0) {
+                msg.resize((size_t) r.n);
+                if (r.n && std::fread(&msg[0], 1, (size_t) r.n, fake_) != r.n) { throw error("split record: truncated"); }
+            } else if (r.n) {
+                if (r.n != out_n) { throw error("split record: reply size differs"); }
+                if (std::fread(out, 1, (size_t) r.n, fake_) != r.n) { throw error("split record: truncated"); }
+            }
+            int64_t ns = 0;
+            if (std::fread(&ns, sizeof(ns), 1, fake_) != 1) { throw error("split record: truncated"); }
+            if (r.status != 0) { throw error("split back (recorded): " + msg); }
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
         net_->send_all(&h, sizeof(h));
         if (n) { net_->send_all(pay, (size_t) n); }
-        net::reply_head r;
         net_->recv_all(&r, sizeof(r));
         if (r.status != 0) {
-            std::string msg((size_t) r.n, '\0');
+            msg.resize((size_t) r.n);
             if (r.n) { net_->recv_all(&msg[0], (size_t) r.n); }
-            throw error("split back: " + msg);
+        } else {
+            if (r.n != out_n) {
+                throw error(strf_("split back: reply of %llu bytes, expected %llu", (unsigned long long) r.n,
+                                  (unsigned long long) out_n));
+            }
+            if (out_n) { net_->recv_all(out, (size_t) out_n); }
         }
-        if (r.n != out_n) {
-            throw error(strf_("split back: reply of %llu bytes, expected %llu", (unsigned long long) r.n,
-                              (unsigned long long) out_n));
+        if (rec_) {
+            const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - t0).count();
+            std::fwrite(&h, sizeof(h), 1, rec_);
+            if (n) { std::fwrite(pay, 1, (size_t) n, rec_); }
+            std::fwrite(&r, sizeof(r), 1, rec_);
+            if (r.status != 0) {
+                if (r.n) { std::fwrite(msg.data(), 1, msg.size(), rec_); }
+            } else if (r.n) {
+                std::fwrite(out, 1, (size_t) r.n, rec_);
+            }
+            std::fwrite(&ns, sizeof(ns), 1, rec_);
+            std::fflush(rec_);
         }
-        if (out_n) { net_->recv_all(out, (size_t) out_n); }
+        if (r.status != 0) { throw error("split back: " + msg); }
+    }
+
+    static int fskip(std::FILE * f, uint64_t n) {
+#if defined(_WIN32)
+        return _fseeki64(f, (__int64) n, SEEK_CUR);
+#else
+        return fseeko(f, (off_t) n, SEEK_CUR);
+#endif
+    }
+
+    // Back: carry out one request. reply/r are filled for a run (streams) or an error (message in err).
+    void split_serve_one(const net::msg_head & h, const std::vector<float> & in, std::vector<float> & out,
+                         std::map<int32_t, int32_t> & rp_map, net::reply_head & r, std::string & err, double & run_ms) {
+        run_ms = 0;
+        try {
+            switch ((net::op) h.op) {
+                case net::op::seq_new: {
+                    const int32_t id = seq_new();
+                    if (id != h.a) {
+                        seq_free(id);
+                        throw error(strf_("seq_new gave %d, the front has %d", id, h.a));
+                    }
+                    break;
+                }
+                case net::op::seq_free: seq_free(h.a); break;
+                case net::op::seq_clear: seq_clear(h.a); break;
+                case net::op::seq_copy: seq_copy(h.a, h.b); break;
+                case net::op::rp_take: {
+                    const restore_point p = rp_take(h.a);
+                    auto it = rp_map.find(h.b);
+                    if (it != rp_map.end()) { rp_free(it->second); }
+                    rp_map[h.b] = p.id;
+                    break;
+                }
+                case net::op::rp_free: {
+                    auto it = rp_map.find(h.b);
+                    if (it != rp_map.end()) { rp_free(it->second); rp_map.erase(it); }
+                    break;
+                }
+                case net::op::seq_restore: {
+                    auto it = rp_map.find(h.b);
+                    if (it == rp_map.end()) { throw error(strf_("no restore point %d", h.b)); }
+                    seq_restore(h.a, it->second);
+                    break;
+                }
+                case net::op::window_keep: window_keep(h.a, h.pos); break;
+                case net::op::run: {
+                    need(h.a);
+                    SeqGpu & st = *seqs_[(size_t) h.a];
+                    const int T = h.b;
+                    const size_t row = (size_t) S_ * E_;
+                    if (T <= 0 || h.n != (uint64_t) T * row * sizeof(float)) { throw error("run: bad payload size"); }
+                    if (st.len != h.pos) {
+                        throw error(strf_("run: sequence %d holds %lld inputs, the front is at %lld", h.a,
+                                          (long long) st.len, (long long) h.pos));
+                    }
+                    if (h.pos + T > n_ctx_) { throw error("run: past the context"); }
+                    out.resize((size_t) T * row);
+                    const bool save_vw = (h.c & 1) != 0;
+                    if (save_vw && T > batch_max_) { throw error("run: verify window larger than a batch"); }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int done = 0; done < T;) {
+                        const int tb = std::min(T - done, batch_max_);
+                        net_in_ = in.data() + (size_t) done * row;
+                        net_out_ = out.data() + (size_t) done * row;
+                        if (save_vw) { st.vw_len0 = st.len; st.vw_n = tb; }
+                        try {
+                            run_tokens_batch(st, nullptr, nullptr, tb, logits_mode::none, logits_tmp_, save_vw,
+                                             nullptr, false);
+                        } catch (...) {
+                            net_in_ = nullptr;
+                            net_out_ = nullptr;
+                            throw;
+                        }
+                        net_in_ = nullptr;
+                        net_out_ = nullptr;
+                        if (save_vw) { st.vw_active = true; }
+                        counters_.inputs += (uint64_t) tb;
+                        done += tb;
+                    }
+                    sync_exp_stats();
+                    run_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    r.n = (uint64_t) T * row * sizeof(float);
+                    break;
+                }
+                default: throw error(strf_("unknown request %u", h.op));
+            }
+        } catch (const std::exception & e) {
+            err = e.what();
+        }
     }
 
     void split_back_serve(const std::string & hostport) override {
         const hparams & hp = m_.hp;
         if (hp.split_total == 0 || hp.split_first()) {
             throw error("the back of a network layer split needs MAYA_NC_LAYER_RANGE=<cut>:<n>");
+        }
+        if (hostport.rfind("replay:", 0) == 0) {
+            split_back_replay(hostport.substr(7));
+            return;
         }
         net::channel ch;
         std::fprintf(stderr, "maya-nemochonk: split back (layers %u-%u of %u): connecting to %s\n", hp.split_lo,
@@ -18911,92 +19120,11 @@ class cuda_backend final : public backend {
                 in.resize((size_t) ((h.n + 3) / 4));
                 ch.recv_all(in.data(), (size_t) h.n);
             }
-            const auto op = (net::op) h.op;
-            if (op == net::op::bye) { return; }
+            if ((net::op) h.op == net::op::bye) { return; }
             net::reply_head r;
-            const float * reply = nullptr;
             std::string err;
-            try {
-                switch (op) {
-                    case net::op::seq_new: {
-                        const int32_t id = seq_new();
-                        if (id != h.a) {
-                            seq_free(id);
-                            throw error(strf_("seq_new gave %d, the front has %d", id, h.a));
-                        }
-                        break;
-                    }
-                    case net::op::seq_free: seq_free(h.a); break;
-                    case net::op::seq_clear: seq_clear(h.a); break;
-                    case net::op::seq_copy: seq_copy(h.a, h.b); break;
-                    case net::op::rp_take: {
-                        const restore_point p = rp_take(h.a);
-                        auto it = rp_map.find(h.b);
-                        if (it != rp_map.end()) { rp_free(it->second); }
-                        rp_map[h.b] = p.id;
-                        break;
-                    }
-                    case net::op::rp_free: {
-                        auto it = rp_map.find(h.b);
-                        if (it != rp_map.end()) { rp_free(it->second); rp_map.erase(it); }
-                        break;
-                    }
-                    case net::op::seq_restore: {
-                        auto it = rp_map.find(h.b);
-                        if (it == rp_map.end()) { throw error(strf_("no restore point %d", h.b)); }
-                        seq_restore(h.a, it->second);
-                        break;
-                    }
-                    case net::op::window_keep: window_keep(h.a, h.pos); break;
-                    case net::op::run: {
-                        need(h.a);
-                        SeqGpu & st = *seqs_[(size_t) h.a];
-                        const int T = h.b;
-                        const size_t row = (size_t) S_ * E_;
-                        if (T <= 0 || h.n != (uint64_t) T * row * sizeof(float)) { throw error("run: bad payload size"); }
-                        if (st.len != h.pos) {
-                            throw error(strf_("run: sequence %d holds %lld inputs, the front is at %lld", h.a,
-                                              (long long) st.len, (long long) h.pos));
-                        }
-                        if (h.pos + T > n_ctx_) { throw error("run: past the context"); }
-                        out.resize((size_t) T * row);
-                        const bool save_vw = (h.c & 1) != 0;
-                        if (save_vw && T > batch_max_) { throw error("run: verify window larger than a batch"); }
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int done = 0; done < T;) {
-                            const int tb = std::min(T - done, batch_max_);
-                            net_in_ = in.data() + (size_t) done * row;
-                            net_out_ = out.data() + (size_t) done * row;
-                            if (save_vw) { st.vw_len0 = st.len; st.vw_n = tb; }
-                            try {
-                                run_tokens_batch(st, nullptr, nullptr, tb, logits_mode::none, logits_tmp_, save_vw,
-                                                 nullptr, false);
-                            } catch (...) {
-                                net_in_ = nullptr;
-                                net_out_ = nullptr;
-                                throw;
-                            }
-                            net_in_ = nullptr;
-                            net_out_ = nullptr;
-                            if (save_vw) { st.vw_active = true; }
-                            counters_.inputs += (uint64_t) tb;
-                            done += tb;
-                        }
-                        sync_exp_stats();
-                        if (trace) {
-                            std::fprintf(stderr, "split back: seq %d pos %lld T %d %.2f ms\n", h.a, (long long) h.pos,
-                                         T, std::chrono::duration<double, std::milli>(
-                                                std::chrono::steady_clock::now() - t0).count());
-                        }
-                        reply = out.data();
-                        r.n = (uint64_t) T * row * sizeof(float);
-                        break;
-                    }
-                    default: throw error(strf_("unknown request %u", h.op));
-                }
-            } catch (const std::exception & e) {
-                err = e.what();
-            }
+            double ms = 0;
+            split_serve_one(h, in, out, rp_map, r, err, ms);
             if (!err.empty()) {
                 std::fprintf(stderr, "maya-nemochonk: split back: request %u failed: %s\n", h.op, err.c_str());
                 std::fflush(stderr);
@@ -19006,13 +19134,110 @@ class cuda_backend final : public backend {
                 ch.send_all(err.data(), err.size());
                 continue;
             }
+            if (trace && (net::op) h.op == net::op::run) {
+                std::fprintf(stderr, "split back: seq %d pos %lld T %d %.2f ms\n", h.a, (long long) h.pos, h.b, ms);
+            }
             ch.send_all(&r, sizeof(r));
-            if (r.n) { ch.send_all(reply, (size_t) r.n); }
+            if (r.n) { ch.send_all(out.data(), (size_t) r.n); }
         }
+    }
+
+    // Back alone: run a front's record. Prints per loop the decode (T = 1) and prompt (T > 1) timings, the front's
+    // recorded round trips, and how far the outputs are from the recorded ones (the engine is not bit-exact run to
+    // run: CPU expert sums).
+    void split_back_replay(const std::string & path) {
+        std::FILE * f = std::fopen(path.c_str(), "rb");
+        if (!f) { throw error("MAYA_NC_SPLIT_REPLAY: cannot open " + path); }
+        char mg[8];
+        net::hello_body front, back, mine = split_hello();
+        if (std::fread(mg, 8, 1, f) != 1 || std::memcmp(mg, kRecMagic, 8) != 0 ||
+            std::fread(&front, sizeof(front), 1, f) != 1 || std::fread(&back, sizeof(back), 1, f) != 1) {
+            std::fclose(f);
+            throw error("MAYA_NC_SPLIT_REPLAY: not a split record: " + path);
+        }
+        if (back.split_lo != mine.split_lo || back.split_hi != mine.split_hi || back.split_total != mine.split_total) {
+            std::fclose(f);
+            throw error(strf_("MAYA_NC_SPLIT_REPLAY: recorded with back layers %u-%u, this back %u-%u", back.split_lo,
+                              back.split_hi - 1, mine.split_lo, mine.split_hi - 1));
+        }
+        long start = std::ftell(f);
+        const char * le = std::getenv("MAYA_NC_SPLIT_REPLAY_LOOPS");
+        const int loops = le ? std::max(1, std::atoi(le)) : 1;
+        const bool trace = env_flag("MAYA_NC_SPLIT_TRACE") != 0;
+        std::fprintf(stderr, "maya-nemochonk: split replay %s (front layers %u-%u, this back %u-%u), %d loop(s)\n",
+                     path.c_str(), front.split_lo, front.split_hi - 1, mine.split_lo, mine.split_hi - 1, loops);
+        std::vector<float> in, out, rec_out;
+        for (int loop = 0; loop < loops; ++loop) {
+            std::fseek(f, start, SEEK_SET);
+            std::map<int32_t, int32_t> rp_map;
+            std::vector<double> dec, dec_rt;
+            double pr_ms = 0, pr_rt = 0, max_diff = 0;
+            int64_t pr_tok = 0, n_req = 0, n_exact = 0, n_runs = 0;
+            for (;;) {
+                net::msg_head h;
+                if (std::fread(&h, sizeof(h), 1, f) != 1) { break; }
+                in.resize((size_t) ((h.n + 3) / 4));
+                if (h.n && std::fread(in.data(), 1, (size_t) h.n, f) != h.n) { throw error("replay: truncated"); }
+                net::reply_head rr;
+                if (std::fread(&rr, sizeof(rr), 1, f) != 1) { throw error("replay: truncated"); }
+                rec_out.resize((size_t) ((rr.n + 3) / 4));
+                if (rr.n && std::fread(rec_out.data(), 1, (size_t) rr.n, f) != rr.n) { throw error("replay: truncated"); }
+                int64_t ns = 0;
+                if (std::fread(&ns, sizeof(ns), 1, f) != 1) { throw error("replay: truncated"); }
+                ++n_req;
+                net::reply_head r;
+                std::string err;
+                double ms = 0;
+                split_serve_one(h, in, out, rp_map, r, err, ms);
+                if (!err.empty()) {
+                    if (rr.status != 0) { continue; }  // failed when recorded as well
+                    throw error(strf_("replay: request %lld (op %u) failed: %s", (long long) n_req, h.op, err.c_str()));
+                }
+                if ((net::op) h.op != net::op::run) { continue; }
+                ++n_runs;
+                const size_t nf = (size_t) (r.n / 4);
+                double md = 0;
+                for (size_t i = 0; i < nf && rr.status == 0; ++i) { md = std::max(md, (double) std::fabs(out[i] - rec_out[i])); }
+                if (md == 0) { ++n_exact; }
+                max_diff = std::max(max_diff, md);
+                if (h.b == 1) {
+                    dec.push_back(ms);
+                    dec_rt.push_back(ns / 1e6);
+                } else {
+                    pr_ms += ms;
+                    pr_rt += ns / 1e6;
+                    pr_tok += h.b;
+                }
+                if (trace) {
+                    std::fprintf(stderr, "replay: seq %d pos %lld T %d %.2f ms (recorded round trip %.2f ms) max|diff| %.3g\n",
+                                 h.a, (long long) h.pos, h.b, ms, ns / 1e6, md);
+                }
+            }
+            // leave nothing behind for the next loop
+            for (auto & kv : rp_map) { rp_free(kv.second); }
+            const std::vector<int32_t> live = live_;
+            for (int32_t id : live) { seq_free(id); }
+            auto pct = [](std::vector<double> v, double p) {
+                if (v.empty()) { return 0.0; }
+                std::sort(v.begin(), v.end());
+                return v[(size_t) std::min<double>(v.size() - 1, p * (v.size() - 1) + 0.5)];
+            };
+            std::fprintf(stderr,
+                         "replay: loop %d: %lld requests, %lld runs (%lld bit-exact, max|diff| %.3g); decode %zu: "
+                         "median %.2f p10 %.2f p90 %.2f ms (recorded round trip median %.2f); prompt %lld tokens "
+                         "%.1f ms (%.1f tok/s; recorded round trip %.1f ms)\n",
+                         loop + 1, (long long) n_req, (long long) n_runs, (long long) n_exact, max_diff, dec.size(),
+                         pct(dec, 0.5), pct(dec, 0.1), pct(dec, 0.9), pct(dec_rt, 0.5), (long long) pr_tok, pr_ms,
+                         pr_ms > 0 ? pr_tok * 1000.0 / pr_ms : 0.0, pr_rt);
+            std::fflush(stderr);
+        }
+        std::fclose(f);
     }
 
   private:
     std::unique_ptr<net::channel> net_;  // front: the connection to the back
+    std::FILE * rec_ = nullptr;          // front: MAYA_NC_SPLIT_RECORD
+    std::FILE * fake_ = nullptr;         // front: MAYA_NC_SPLIT_FAKE_BACK
     const float * net_in_ = nullptr;     // back: the streams to start from (run_tokens_batch skips the embedding)
     float * net_out_ = nullptr;          // back: where the streams after the last layer go
 

@@ -732,13 +732,17 @@ int run(int argc, char ** argv) {
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
 
     // flash-local: the back of a network layer split serves the front's requests until it says bye.
-    if (const char * back = std::getenv("MAYA_NC_SPLIT_CONNECT"); back && *back) {
+    const char * back_env = std::getenv("MAYA_NC_SPLIT_CONNECT");
+    const char * replay_env = std::getenv("MAYA_NC_SPLIT_REPLAY");  // the back alone, from a front's record
+    if ((back_env && *back_env) || (replay_env && *replay_env)) {
+        const std::string back = (replay_env && *replay_env) ? std::string("replay:") + replay_env : std::string(back_env);
         try {
             be->split_back_serve(back);
         } catch (const std::exception & e) {
             return fail(std::string("split back: ") + e.what(), 1);
         }
-        say("maya-nemochonk: split back: the front closed the connection");
+        say(replay_env && *replay_env ? "maya-nemochonk: split replay: done"
+                                      : "maya-nemochonk: split back: the front closed the connection");
         return 0;
     }
 
