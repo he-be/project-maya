@@ -878,7 +878,8 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         }
     }
     // flash-local: keep only trunk layers [lo, hi) for a network layer split (MAYA_NC_LAYER_RANGE=lo:hi).
-    // The MTP block is dropped (it would need the last layer's hidden state on the first process).
+    // The front (lo == 0) keeps the MTP block: it computes the head from the back's streams, so it holds the last
+    // hidden state the drafter reads (MAYA_NC_SPLIT_MTP=0 drops it). Other ranges drop it.
     if (const char * rng = std::getenv("MAYA_NC_LAYER_RANGE"); rng && *rng) {
         unsigned lo = 0, hi = 0;
         if (std::sscanf(rng, "%u:%u", &lo, &hi) != 2 || lo >= hi || hi > hp.n_layer) {
@@ -886,9 +887,14 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
                         " trunk layers, got " + rng);
         }
         const uint32_t total = hp.n_layer;
+        const char * smtp = std::getenv("MAYA_NC_SPLIT_MTP");
+        const bool keep_mtp = lo == 0 && hi < total && m->mtp_ok_ && hp.n_nextn == 1 &&
+                              m->layers.size() > (size_t) total && !(smtp && std::strcmp(smtp, "0") == 0);
         std::vector<layer_tensors> keep(m->layers.begin() + lo, m->layers.begin() + hi);
+        if (keep_mtp) { keep.push_back(m->layers[total]); }
         auto slice = [&](std::vector<uint32_t> & v) {
             std::vector<uint32_t> s(v.begin() + lo, v.begin() + hi);
+            if (keep_mtp) { s.push_back(v[total]); }
             v.swap(s);
         };
         slice(hp.head_count_kv);
@@ -896,13 +902,17 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         slice(hp.n_ff_exp);
         m->layers.swap(keep);
         hp.n_layer = hi - lo;
-        hp.n_nextn = 0;
-        hp.n_layer_all = hp.n_layer;
+        hp.n_nextn = keep_mtp ? 1 : 0;
+        hp.n_layer_all = hp.n_layer + (keep_mtp ? 1 : 0);
         hp.split_lo = lo;
         hp.split_hi = hi;
         hp.split_total = total;
-        if (m->mtp_ok_) { m->mtp_note_ = "MTP off: layer range " + std::string(rng); }
-        m->mtp_ok_ = false;
+        if (keep_mtp) {
+            m->mtp_note_ += " (kept on the split front)";
+        } else {
+            if (m->mtp_ok_) { m->mtp_note_ = "MTP off: layer range " + std::string(rng); }
+            m->mtp_ok_ = false;
+        }
         uint64_t bytes = 0;
         auto add = [&](const gguf_tensor * t) { if (t) { bytes += t->nbytes; } };
         for (const layer_tensors & l : m->layers) {
@@ -918,6 +928,7 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             }
         }
         add(m->token_embd); add(m->output); add(m->output_norm); add(m->hc_head_read);
+        if (keep_mtp) { add(m->mtp_token_embd); add(m->mtp_output); }
         m->data_bytes_ = bytes;
     }
     return m;
