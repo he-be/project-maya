@@ -19470,7 +19470,7 @@ class cuda_backend final : public backend {
         rb_protect_ = std::min(rb_protect_, (int) k_);
         rb_on_ = true;
         std::fprintf(stderr, "maya-nemochonk: route bias: VRAM %+.3f RAM %+.3f SSD %+.3f, pool %d, protect %d, T <= %d\n",
-                     rb_val_[0], rb_val_[1], rb_val_[2], rb_pool_, rb_protect_, rb_tmax_);
+                     (double) rb_val_[0], (double) rb_val_[1], (double) rb_val_[2], rb_pool_, rb_protect_, rb_tmax_);
     }
     NcRouteBias rb_for(const LayerGpu & l, int T) const {
         NcRouteBias r;
