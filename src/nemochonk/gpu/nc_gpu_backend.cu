@@ -149,6 +149,34 @@ using nc_sumexp_t = float;
 using nc_sumexp_t = double;
 #endif
 
+// flash-local: MAYA_NC_CPU_MOE_TIMING=1 sums the decode (T == 1) CPU-MoE time and prints it at exit, to tell the CPU's
+// share of a decode token from the rest.
+namespace {
+struct cpu_moe_timing {
+    bool on = false;
+    double us = 0.0;
+    long long calls = 0, experts = 0;
+    cpu_moe_timing() {
+        const char * e = std::getenv("MAYA_NC_CPU_MOE_TIMING");
+        on = e && *e && std::strcmp(e, "0") != 0;
+    }
+    ~cpu_moe_timing() {
+        if (on && calls > 0) {
+            std::fprintf(stderr, "maya-nemochonk: cpu-moe timing (decode): %lld layer calls, %lld experts, %.1f ms total, "
+                                 "%.1f us/call, %.2f us/expert\n",
+                         calls, experts, us / 1000.0, us / (double) calls, us / (double) std::max(1LL, experts));
+        }
+    }
+} g_cpu_moe_timing;
+}  // namespace
+
+static inline void cpu_moe_timing_add(std::chrono::steady_clock::duration d, int n_experts) {
+    if (!g_cpu_moe_timing.on) { return; }
+    g_cpu_moe_timing.us += (double) std::chrono::duration_cast<std::chrono::nanoseconds>(d).count() / 1000.0;
+    g_cpu_moe_timing.calls += 1;
+    g_cpu_moe_timing.experts += n_experts;
+}
+
 // 2^(c - 128): the MXFP4 E8M0 scale that goes with the doubled E2M1 table
 __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     const uint32_t bits = (c >= 2) ? ((uint32_t) (c - 1u) << 23) : (1u << (21u + c));
@@ -22700,6 +22728,7 @@ class cuda_backend final : public backend {
                 up_arr[X] = moe_c_up_ptrs_[X].data();
                 dn_arr[X] = moe_c_dn_ptrs_[X].data();
             }
+            const auto cpu_t0 = std::chrono::steady_clock::now();
             if (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4) {
                 nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
                                         n_cpu_u, up_arr, dn_arr,
@@ -22711,6 +22740,7 @@ class cuda_backend final : public backend {
                                      moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                      lat_h, h_moe_routed_, T, (int) L_, (int) Fx_);
             }
+            if (T == 1) { cpu_moe_timing_add(std::chrono::steady_clock::now() - cpu_t0, n_cpu_u); }
             if (n_gpu_u > 0) {
                 NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
                                      cudaMemcpyHostToDevice, st));
