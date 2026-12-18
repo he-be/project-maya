@@ -715,6 +715,12 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             own_mtp = true;
             if (hp.n_nextn != 1) {
                 own_why = "model declares " + std::to_string(hp.n_nextn) + " MTP blocks (only 1 is supported)";
+            } else if (!mistral && hp.n_ff_exp[hp.n_layer] &&
+                       f.tensor("blk." + std::to_string(hp.n_layer) + ".ffn_pre_exp_norm.weight") == nullptr) {
+                // Mistral 5 Flash (llama.cpp GGUF): its MTP MoE has no ffn_pre_exp_norm - llama.cpp feeds the experts
+                // the ffn_norm output there; not supported yet (local patch), the trunk runs without MTP
+                own_mtp = false;
+                own_why = "MTP block has no ffn_pre_exp_norm (Mistral 5 Flash layout, not supported yet)";
             } else if (!mistral) {
                 layer_tensors mtp_l;
                 load_sparse_and_ffn(f, hp, hp.n_layer, /*is_mtp=*/true, mtp_l);
