@@ -1,0 +1,42 @@
+{
+ "_": "NemoChonk-Flash MXFP4 on llm-server alone (VRAM + RAM + SSD tier) with the Flash MTP drafter: for checking MTP, slow.",
+ "exe": "/root/maya/build-split/maya-nemochonk",
+ "backend": "cuda",
+ "gpu": [
+  0,
+  1
+ ],
+ "args": [
+  "--backend",
+  "cuda",
+  "--model",
+  "/root/models/nemochonk-flash-MXFP4-q8_0/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+  "--mtp",
+  "/root/models/nemochonk-flash-MXFP4-q8_0/mtp/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+  "--max-context",
+  "32768",
+  "--kv",
+  "f16",
+  "--gpus",
+  "0,1",
+  "--ram-gb",
+  "90",
+  "--drafting",
+  "mtp"
+ ],
+ "cwd": "/root/maya",
+ "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
+ "chat_template": "/root/models/nemochonk-flash-common/tokenizer/chat_template.jinja",
+ "model_name": "nemochonk-flash-mxfp4",
+ "port": 8097,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+ },
+ "log": "/root/maya/nemochonk-flash-mx-1box-mtp.log"
+}
