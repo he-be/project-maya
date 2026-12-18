@@ -18967,6 +18967,10 @@ class cuda_backend final : public backend {
         const auto t0 = std::chrono::steady_clock::now();
         net_->send_all(&h, sizeof(h));
         if (n) { net_->send_all(pay, (size_t) n); }
+        if (rec_) {  // the request now: the front receives the reply into the same buffer it sent (h_streams_)
+            std::fwrite(&h, sizeof(h), 1, rec_);
+            if (n) { std::fwrite(pay, 1, (size_t) n, rec_); }
+        }
         net_->recv_all(&r, sizeof(r));
         if (r.status != 0) {
             msg.resize((size_t) r.n);
@@ -18981,8 +18985,6 @@ class cuda_backend final : public backend {
         if (rec_) {
             const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - t0).count();
-            std::fwrite(&h, sizeof(h), 1, rec_);
-            if (n) { std::fwrite(pay, 1, (size_t) n, rec_); }
             std::fwrite(&r, sizeof(r), 1, rec_);
             if (r.status != 0) {
                 if (r.n) { std::fwrite(msg.data(), 1, msg.size(), rec_); }
