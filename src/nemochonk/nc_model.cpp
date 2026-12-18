@@ -590,7 +590,14 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         m->mtp_output = m->output;
 
         m->layers.resize(hp.n_layer);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        // flash-local: with MAYA_NC_LAYER_RANGE only the range's layers are read, so a GGUF sliced to those layers
+        // (tools/nemochonk/slice_gguf.py) loads; the range is applied (and checked) after the MTP block below.
+        unsigned rng_lo = 0, rng_hi = hp.n_layer;
+        if (const char * rng = std::getenv("MAYA_NC_LAYER_RANGE"); rng && *rng) {
+            unsigned lo = 0, hi = 0;
+            if (std::sscanf(rng, "%u:%u", &lo, &hi) == 2 && lo < hi && hi <= hp.n_layer) { rng_lo = lo; rng_hi = hi; }
+        }
+        for (uint32_t il = rng_lo; il < rng_hi; ++il) {
             load_sparse_and_ffn(f, hp, il, /*is_mtp=*/false, m->layers[il]);
         }
     } else {

@@ -13891,6 +13891,14 @@ struct DevCtx {
     double       pcie_gbps = 0.0;
 };
 
+// flash-local: fill a RAM-tier expert buffer from the model file with unbuffered reads (O_DIRECT /
+// FILE_FLAG_NO_BUFFERING) so the copy does not also sit in the OS page cache; falls back to the mmap.
+static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers::DirectFile * df, uint64_t file_off,
+                                  size_t n) {
+    if (df && df->is_open() && df->is_direct() && df->read_at(dst, n, file_off)) { return; }
+    std::memcpy(dst, mmap_src, n);
+}
+
 class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
@@ -15347,10 +15355,12 @@ class cuda_backend final : public backend {
                                     NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
                                     for (uint32_t j = 0; j < n_ram; ++j) {
                                         const uint32_t e = order[n_vram + n_helper + j];
-                                        std::memcpy(up_ram_h + (size_t) j * l.up_stride,
-                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
-                                        std::memcpy(dn_ram_h + (size_t) j * l.dn_stride,
-                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                                        fill_from_file(up_ram_h + (size_t) j * l.up_stride,
+                                                       l.h_up_src + (size_t) e * l.up_stride, l.up_df,
+                                                       l.up_file_off + (uint64_t) e * l.up_stride, l.up_stride);
+                                        fill_from_file(dn_ram_h + (size_t) j * l.dn_stride,
+                                                       l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
+                                                       l.dn_file_off + (uint64_t) e * l.dn_stride, l.dn_stride);
                                         l.exp_tier[e]  = 1;
                                         l.exp_loc[e]   = 2;
                                         l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
@@ -15706,15 +15716,19 @@ class cuda_backend final : public backend {
                                         NCCK(cudaHostGetDevicePointer(&l.up_ram_d, l.up_ram_h, 0));
                                         NCCK(cudaHostGetDevicePointer(&l.dn_ram_d, l.dn_ram_h, 0));
                                         if (!has_hot) {
-                                            std::memcpy(l.up_ram_h, l.h_up_src + (size_t) n_vram * l.up_stride, ub);
-                                            std::memcpy(l.dn_ram_h, l.h_dn_src + (size_t) n_vram * l.dn_stride, db);
+                                            fill_from_file(l.up_ram_h, l.h_up_src + (size_t) n_vram * l.up_stride, l.up_df,
+                                                           l.up_file_off + (uint64_t) n_vram * l.up_stride, ub);
+                                            fill_from_file(l.dn_ram_h, l.h_dn_src + (size_t) n_vram * l.dn_stride, l.dn_df,
+                                                           l.dn_file_off + (uint64_t) n_vram * l.dn_stride, db);
                                         } else {
                                             for (uint32_t j = 0; j < try_ram; ++j) {
                                                 const uint32_t e = ord[n_vram + j];
-                                                std::memcpy(l.up_ram_h + (size_t) j * l.up_stride,
-                                                            l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
-                                                std::memcpy(l.dn_ram_h + (size_t) j * l.dn_stride,
-                                                            l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                                                fill_from_file(l.up_ram_h + (size_t) j * l.up_stride,
+                                                               l.h_up_src + (size_t) e * l.up_stride, l.up_df,
+                                                               l.up_file_off + (uint64_t) e * l.up_stride, l.up_stride);
+                                                fill_from_file(l.dn_ram_h + (size_t) j * l.dn_stride,
+                                                               l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
+                                                               l.dn_file_off + (uint64_t) e * l.dn_stride, l.dn_stride);
                                             }
                                         }
                                         host_pinned_allocs_.push_back(l.up_ram_h);
