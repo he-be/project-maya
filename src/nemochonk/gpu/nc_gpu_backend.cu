@@ -13895,7 +13895,27 @@ struct DevCtx {
 // FILE_FLAG_NO_BUFFERING) so the copy does not also sit in the OS page cache; falls back to the mmap.
 static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers::DirectFile * df, uint64_t file_off,
                                   size_t n) {
-    if (df && df->is_open() && df->is_direct() && df->read_at(dst, n, file_off)) { return; }
+    if (df && df->is_open() && df->is_direct()) {
+        // large ranges in parallel pieces (each thread has its own aligned bounce buffer)
+        const size_t piece = 64u << 20;
+        const int nt = (int) std::min<size_t>(8, (n + piece - 1) / piece);
+        if (nt <= 1) {
+            if (df->read_at(dst, n, file_off)) { return; }
+        } else {
+            const size_t per = (n + (size_t) nt - 1) / (size_t) nt;
+            std::atomic<bool> ok{true};
+            std::vector<std::thread> th;
+            for (int i = 0; i < nt; ++i) {
+                const size_t a = (size_t) i * per, b = std::min(n, a + per);
+                if (a >= b) { break; }
+                th.emplace_back([&, a, b]() {
+                    if (!df->read_at(dst + a, b - a, file_off + a)) { ok.store(false); }
+                });
+            }
+            for (auto & t : th) { t.join(); }
+            if (ok.load()) { return; }
+        }
+    }
     std::memcpy(dst, mmap_src, n);
 }
 
@@ -15353,14 +15373,21 @@ class cuda_backend final : public backend {
                                     cudaHostAlloc(&dn_ram_h, db, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                                     NCCK(cudaHostGetDevicePointer(&up_ram_d, up_ram_h, 0));
                                     NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
+                                    std::vector<tiers::SsdCopyJob> fill_jobs;  // flash-local: parallel unbuffered fill
                                     for (uint32_t j = 0; j < n_ram; ++j) {
                                         const uint32_t e = order[n_vram + n_helper + j];
-                                        fill_from_file(up_ram_h + (size_t) j * l.up_stride,
-                                                       l.h_up_src + (size_t) e * l.up_stride, l.up_df,
-                                                       l.up_file_off + (uint64_t) e * l.up_stride, l.up_stride);
-                                        fill_from_file(dn_ram_h + (size_t) j * l.dn_stride,
-                                                       l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
-                                                       l.dn_file_off + (uint64_t) e * l.dn_stride, l.dn_stride);
+                                        fill_jobs.push_back({up_ram_h + (size_t) j * l.up_stride,
+                                                             l.h_up_src + (size_t) e * l.up_stride, l.up_df,
+                                                             l.up_file_off + (uint64_t) e * l.up_stride,
+                                                             (size_t) l.up_stride});
+                                        fill_jobs.push_back({dn_ram_h + (size_t) j * l.dn_stride,
+                                                             l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
+                                                             l.dn_file_off + (uint64_t) e * l.dn_stride,
+                                                             (size_t) l.dn_stride});
+                                    }
+                                    tiers::run_ssd_jobs(fill_jobs, false);
+                                    for (uint32_t j = 0; j < n_ram; ++j) {
+                                        const uint32_t e = order[n_vram + n_helper + j];
                                         l.exp_tier[e]  = 1;
                                         l.exp_loc[e]   = 2;
                                         l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
@@ -15721,15 +15748,19 @@ class cuda_backend final : public backend {
                                             fill_from_file(l.dn_ram_h, l.h_dn_src + (size_t) n_vram * l.dn_stride, l.dn_df,
                                                            l.dn_file_off + (uint64_t) n_vram * l.dn_stride, db);
                                         } else {
+                                            std::vector<tiers::SsdCopyJob> fill_jobs;  // flash-local: parallel unbuffered fill
                                             for (uint32_t j = 0; j < try_ram; ++j) {
                                                 const uint32_t e = ord[n_vram + j];
-                                                fill_from_file(l.up_ram_h + (size_t) j * l.up_stride,
-                                                               l.h_up_src + (size_t) e * l.up_stride, l.up_df,
-                                                               l.up_file_off + (uint64_t) e * l.up_stride, l.up_stride);
-                                                fill_from_file(l.dn_ram_h + (size_t) j * l.dn_stride,
-                                                               l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
-                                                               l.dn_file_off + (uint64_t) e * l.dn_stride, l.dn_stride);
+                                                fill_jobs.push_back({l.up_ram_h + (size_t) j * l.up_stride,
+                                                                     l.h_up_src + (size_t) e * l.up_stride, l.up_df,
+                                                                     l.up_file_off + (uint64_t) e * l.up_stride,
+                                                                     (size_t) l.up_stride});
+                                                fill_jobs.push_back({l.dn_ram_h + (size_t) j * l.dn_stride,
+                                                                     l.h_dn_src + (size_t) e * l.dn_stride, l.dn_df,
+                                                                     l.dn_file_off + (uint64_t) e * l.dn_stride,
+                                                                     (size_t) l.dn_stride});
                                             }
+                                            tiers::run_ssd_jobs(fill_jobs, false);
                                         }
                                         host_pinned_allocs_.push_back(l.up_ram_h);
                                         host_pinned_allocs_.push_back(l.dn_ram_h);
