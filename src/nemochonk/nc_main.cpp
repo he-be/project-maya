@@ -921,11 +921,22 @@ int run(int argc, char ** argv) {
                 in.n = n_prompt;
                 in.tokens = prompt_ids.data();
                 nc::append_options ao;
-                ao.logits = nc::logits_mode::last;
+                // flash-local: MAYA_NC_DUMP_ALL=1 with --dump-logits writes every prompt position's logits
+                // (teacher forcing, for comparing against llama.cpp), then continues from the last row.
+                const char * dump_all_env = std::getenv("MAYA_NC_DUMP_ALL");
+                const bool dump_all = dump.is_open() && dump_all_env && std::atoi(dump_all_env) != 0;
+                ao.logits = dump_all ? nc::logits_mode::all : nc::logits_mode::last;
                 ao.logits_out = &logits;
                 ao.chunk = a.prefill_chunk;
                 ao.ablate = ids_ablate;
                 be->append(seq, in, ao);
+                if (dump_all) {
+                    const size_t nv = bi.n_vocab;
+                    if (logits.size() != (size_t) n_prompt * nv) { throw nc::error("MAYA_NC_DUMP_ALL: wrong logits size"); }
+                    dump.write(reinterpret_cast<const char *>(logits.data()),
+                               (std::streamsize) ((size_t) (n_prompt - 1) * nv * sizeof(float)));
+                    logits.erase(logits.begin(), logits.end() - (std::ptrdiff_t) nv);
+                }
             }
             finite_and_dump(n_prompt);
             if (smp) { smp->accept(prompt_ids.data(), prompt_ids.size()); }
