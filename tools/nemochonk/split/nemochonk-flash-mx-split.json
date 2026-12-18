@@ -1,0 +1,17 @@
+{
+ "_": "NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52 -MaxContext 32768) on port 5152.",
+ "exe": "/root/maya/build-split/maya-nemochonk",
+ "backend": "cuda",
+ "gpu": [0, 1],
+ "args": ["--backend", "cuda", "--model", "/root/models/nemochonk-flash-MXFP4-q8_0/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+          "--max-context", "32768", "--kv", "f16", "--gpus", "0,1", "--drafting", "off"],
+ "cwd": "/root/maya",
+ "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
+ "chat_template": "/root/models/nemochonk-flash-common/tokenizer/chat_template.jinja",
+ "model_name": "nemochonk-flash-mxfp4",
+ "port": 8097,
+ "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+ "reasoning_effort": "high",
+ "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "MAYA_NC_LAYER_RANGE": "0:34", "MAYA_NC_SPLIT_LISTEN": "5152"},
+ "log": "/root/maya/nemochonk-flash-mx-split.log"
+}

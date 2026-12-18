@@ -672,6 +672,11 @@ int run(int argc, char ** argv) {
     std::unique_ptr<nc::backend> be;
     try {
         if (a.backend == "cpu") {
+            // flash-local: the network layer split lives in the CUDA backend only; the CPU backend would silently run
+            // the layer range alone and write garbage (12/19: a serve config without --backend cuda did that)
+            if (const char * rng = std::getenv("MAYA_NC_LAYER_RANGE"); rng && *rng) {
+                return fail("MAYA_NC_LAYER_RANGE (network layer split) needs --backend cuda", 2);
+            }
             nc::cpu_backend_options c;
             c.n_threads = threads;
             c.n_ctx = ctx;
