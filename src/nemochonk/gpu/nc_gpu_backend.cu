@@ -73,6 +73,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -15754,9 +15755,24 @@ class cuda_backend final : public backend {
 #ifdef _WIN32
                                     p = _aligned_malloc(sz, 64u);
 #else
-                                    if (posix_memalign(&p, 64u, sz) != 0) { p = nullptr; }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-                                    if (p && sz >= (2ull << 20)) { (void) madvise(p, sz, MADV_HUGEPAGE); }
+                                    // flash-local: 2 MiB-aligned so madvise(MADV_HUGEPAGE) applies (a 64-byte aligned
+                                    // block is not page-aligned and madvise fails with EINVAL: no huge pages at all
+                                    // for the RAM experts the CPU reads every token). MAYA_NC_RAM_THP=0: as before.
+                                    static const bool thp = env_flag("MAYA_NC_RAM_THP") != 0;
+                                    if (thp && sz >= (2ull << 20)) {
+                                        const size_t a2 = 2ull << 20;
+                                        const size_t sz2 = (sz + a2 - 1) / a2 * a2;
+                                        if (posix_memalign(&p, a2, sz2) != 0) { p = nullptr; }
+                                        if (p && madvise(p, sz2, MADV_HUGEPAGE) != 0) {
+                                            std::fprintf(stderr, "maya-nemochonk: madvise(MADV_HUGEPAGE) failed: %s\n",
+                                                         std::strerror(errno));
+                                        }
+                                    } else if (posix_memalign(&p, 64u, sz) != 0) {
+                                        p = nullptr;
+                                    }
+#else
+                                    if (posix_memalign(&p, 64u, sz) != 0) { p = nullptr; }
 #endif
 #endif
                                     return reinterpret_cast<uint8_t *>(p);
