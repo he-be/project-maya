@@ -151,24 +151,23 @@ using nc_sumexp_t = double;
 
 // flash-local: MAYA_NC_CPU_MOE_TIMING=1 sums the decode (T == 1) CPU-MoE time and prints it at exit, to tell the CPU's
 // share of a decode token from the rest.
-namespace {
-struct cpu_moe_timing {
+struct nc_cpu_moe_timing {
     bool on = false;
     double us = 0.0;
     long long calls = 0, experts = 0;
-    cpu_moe_timing() {
+    nc_cpu_moe_timing() {
         const char * e = std::getenv("MAYA_NC_CPU_MOE_TIMING");
         on = e && *e && std::strcmp(e, "0") != 0;
     }
-    ~cpu_moe_timing() {
+    ~nc_cpu_moe_timing() {
         if (on && calls > 0) {
             std::fprintf(stderr, "maya-nemochonk: cpu-moe timing (decode): %lld layer calls, %lld experts, %.1f ms total, "
                                  "%.1f us/call, %.2f us/expert\n",
                          calls, experts, us / 1000.0, us / (double) calls, us / (double) std::max(1LL, experts));
         }
     }
-} g_cpu_moe_timing;
-}  // namespace
+};
+static nc_cpu_moe_timing g_cpu_moe_timing;
 
 static inline void cpu_moe_timing_add(std::chrono::steady_clock::duration d, int n_experts) {
     if (!g_cpu_moe_timing.on) { return; }
