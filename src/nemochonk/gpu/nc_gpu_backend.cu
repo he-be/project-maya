@@ -14016,6 +14016,76 @@ static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers
     std::memcpy(dst, mmap_src, n);
 }
 
+// flash-local: VRAM experts straight from the file. The plain path cudaMemcpy'd each expert from the mmap (one thread,
+// page faults on ZFS, ~0.2-1 GB/s, VRAM rising in steps); here MAYA_NC_VRAM_FILL_THREADS (8) threads each O_DIRECT-read
+// an expert's up and down rows into one of two pinned buffers and cudaMemcpyAsync them on their own stream (the
+// Strata loader fix: pread x 8 + pinned + streams reached the disk's ~2.2 GB/s). MAYA_NC_VRAM_FILL_THREADS=0: old path.
+static std::atomic<uint64_t> g_vram_fill_bytes{0};
+static std::atomic<int64_t> g_vram_fill_us{0};
+static bool vram_fill_direct(int dev_runtime, uint8_t * up_d, uint8_t * dn_d, size_t up_stride, size_t dn_stride,
+                             const uint32_t * ord, uint32_t n, tiers::DirectFile * up_df, uint64_t up_off,
+                             tiers::DirectFile * dn_df, uint64_t dn_off) {
+    static const int nt_env = [] {
+        const char * v = std::getenv("MAYA_NC_VRAM_FILL_THREADS");
+        return (v && *v) ? std::atoi(v) : 8;
+    }();
+    if (nt_env <= 0 || n == 0 || !up_df || !dn_df || !up_df->is_open() || !dn_df->is_open() || !up_df->is_direct() ||
+        !dn_df->is_direct()) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int nt = (int) std::min<uint32_t>((uint32_t) nt_env, n);
+    const size_t pair = up_stride + dn_stride;
+    std::atomic<uint32_t> next{0};
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; ++i) {
+        th.emplace_back([&]() {
+            cudaSetDevice(dev_runtime);
+            uint8_t * buf[2] = {nullptr, nullptr};
+            cudaEvent_t ev[2] = {nullptr, nullptr};
+            cudaStream_t sm = nullptr;
+            bool good = cudaStreamCreateWithFlags(&sm, cudaStreamNonBlocking) == cudaSuccess;
+            for (int b = 0; b < 2 && good; ++b) {
+                good = cudaHostAlloc(reinterpret_cast<void **>(&buf[b]), pair, cudaHostAllocPortable) == cudaSuccess &&
+                       cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) == cudaSuccess;
+            }
+            bool used[2] = {false, false};
+            for (int k = 0; good && ok.load(std::memory_order_relaxed); ++k) {
+                const uint32_t j = next.fetch_add(1);
+                if (j >= n) { break; }
+                const int b = k & 1;
+                if (used[b] && cudaEventSynchronize(ev[b]) != cudaSuccess) { good = false; break; }
+                const uint32_t e = ord ? ord[j] : j;
+                if (!up_df->read_at(buf[b], up_stride, up_off + (uint64_t) e * up_stride) ||
+                    !dn_df->read_at(buf[b] + up_stride, dn_stride, dn_off + (uint64_t) e * dn_stride)) {
+                    good = false;
+                    break;
+                }
+                good = cudaMemcpyAsync(up_d + (size_t) j * up_stride, buf[b], up_stride, cudaMemcpyHostToDevice, sm) ==
+                           cudaSuccess &&
+                       cudaMemcpyAsync(dn_d + (size_t) j * dn_stride, buf[b] + up_stride, dn_stride,
+                                       cudaMemcpyHostToDevice, sm) == cudaSuccess &&
+                       cudaEventRecord(ev[b], sm) == cudaSuccess;
+                used[b] = true;
+            }
+            if (sm) { good = (cudaStreamSynchronize(sm) == cudaSuccess) && good; }
+            for (int b = 0; b < 2; ++b) {
+                if (ev[b]) { cudaEventDestroy(ev[b]); }
+                if (buf[b]) { cudaFreeHost(buf[b]); }
+            }
+            if (sm) { cudaStreamDestroy(sm); }
+            if (!good) { ok.store(false); }
+        });
+    }
+    for (auto & t : th) { t.join(); }
+    if (ok.load()) {
+        g_vram_fill_bytes += (uint64_t) n * pair;
+        g_vram_fill_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return ok.load();
+}
+
 class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
@@ -15604,7 +15674,11 @@ class cuda_backend final : public backend {
                                 const size_t db = (size_t) n_vram * l.dn_stride;
                                 NCCK(cudaMalloc(&l.up_vram_d, ub));
                                 NCCK(cudaMalloc(&l.dn_vram_d, db));
-                                if (!has_hot) {
+                                if (vram_fill_direct(devs_[(size_t) di].runtime, l.up_vram_d, l.dn_vram_d, l.up_stride,
+                                                     l.dn_stride, has_hot ? ord.data() : nullptr, n_vram, l.up_df,
+                                                     l.up_file_off, l.dn_df, l.dn_file_off)) {
+                                    // filled from the file in parallel
+                                } else if (!has_hot) {
                                     NCCK(cudaMemcpy(l.up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
                                     NCCK(cudaMemcpy(l.dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
                                 } else {
@@ -15758,8 +15832,8 @@ class cuda_backend final : public backend {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
                                     // flash-local: 2 MiB-aligned so madvise(MADV_HUGEPAGE) applies (a 64-byte aligned
                                     // block is not page-aligned and madvise fails with EINVAL: no huge pages at all
-                                    // for the RAM experts the CPU reads every token). MAYA_NC_RAM_THP=0: as before.
-                                    static const bool thp = env_flag("MAYA_NC_RAM_THP") != 0;
+                                    // for the RAM experts the CPU reads every token). Opt-in: MAYA_NC_RAM_THP=1.
+                                    static const bool thp = env_flag("MAYA_NC_RAM_THP") == 1;  // measured no faster (12/19): opt-in
                                     if (thp && sz >= (2ull << 20)) {
                                         const size_t a2 = 2ull << 20;
                                         const size_t sz2 = (sz + a2 - 1) / a2 * a2;
@@ -17970,6 +18044,11 @@ class cuda_backend final : public backend {
             std::fprintf(stderr, "maya-nemochonk: RAM tier fill: %.1f GiB unbuffered, %.1f GiB from the mmap%s\n",
                          g_fill_direct_bytes.load() / 1073741824.0, g_fill_mmap_bytes.load() / 1073741824.0,
                          memline.c_str());
+            if (g_vram_fill_bytes.load() > 0) {
+                const double gib = g_vram_fill_bytes.load() / 1073741824.0, sec = g_vram_fill_us.load() / 1e6;
+                std::fprintf(stderr, "maya-nemochonk: VRAM expert fill: %.1f GiB from the file in %.1f s (%.2f GB/s)\n",
+                             gib, sec, sec > 0 ? g_vram_fill_bytes.load() / 1e9 / sec : 0.0);
+            }
             std::fflush(stderr);
         }
         split_init();
