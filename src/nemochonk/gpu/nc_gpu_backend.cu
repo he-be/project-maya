@@ -15953,8 +15953,8 @@ class cuda_backend final : public backend {
                                         if (cudaHostRegister(l.up_ram_parts[0], ubr, cudaHostRegisterDefault) == cudaSuccess) {
                                             if (cudaHostRegister(l.dn_ram_parts[0], dbr, cudaHostRegisterDefault) == cudaSuccess) {
                                                 l.ram_registered = true;
-                                                ram_registered_.push_back(l.up_ram_parts[0]);
-                                                ram_registered_.push_back(l.dn_ram_parts[0]);
+                                                ram_registered_.push_back({l.up_ram_parts[0], devs_[(size_t) l.di].runtime});
+                                                ram_registered_.push_back({l.dn_ram_parts[0], devs_[(size_t) l.di].runtime});
                                                 ram_registered_bytes_ += ubr + dbr;
                                             } else {
                                                 (void) cudaGetLastError();
@@ -18295,7 +18295,12 @@ class cuda_backend final : public backend {
         }
         plain_ram_allocs_.clear();
 #endif
-        for (void * rp : ram_registered_) { cudaHostUnregister(rp); }
+        for (const auto & rp : ram_registered_) {
+            cudaSetDevice(rp.second);
+            if (cudaHostUnregister(rp.first) != cudaSuccess) {
+                std::fprintf(stderr, "maya-nemochonk: cudaHostUnregister failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            }
+        }
         ram_registered_.clear();
         for (void * pp : host_plain_allocs_) {
 #ifdef _WIN32
@@ -20335,7 +20340,8 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> moe_c_up_ptrs_[nc::kMaxNumaPools];
     std::vector<const uint8_t *> moe_c_dn_ptrs_[nc::kMaxNumaPools];
     std::vector<void *> host_plain_allocs_;
-    std::vector<void *> ram_registered_;   // flash-local: cudaHostRegister'ed RAM expert parts (unregistered before free)
+    std::vector<std::pair<void *, int>> ram_registered_;  // flash-local: cudaHostRegister'ed RAM expert parts and the
+                                                          // device they were registered on (unregistered there, before free)
     uint64_t ram_registered_bytes_ = 0;
     int32_t * h_moe_ids_ = nullptr;
     float *   h_moe_wts_ = nullptr;
