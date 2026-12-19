@@ -17724,6 +17724,9 @@ class cuda_backend final : public backend {
             }
         }
         NCCK(cudaMallocHost(reinterpret_cast<void **>(&h_streams_), (size_t) batch_max_ * S_ * E_ * sizeof(float)));
+        if (m_.hp.split_total != 0 && m_.hp.split_first() && !m_.hp.split_last() && env_flag("MAYA_NC_SPLIT_PIPE") == 1) {
+            NCCK(cudaMallocHost(reinterpret_cast<void **>(&h_reply_), (size_t) batch_max_ * S_ * E_ * sizeof(float)));
+        }
         // verify-window GDP snapshots
         vw_gdp_.resize((size_t) gdp_count_ * (size_t) tp_n_);
         for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -18306,6 +18309,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_.empty() ? 0 : devs_[0].runtime);
             cudaFreeHost(h_streams_);
             h_streams_ = nullptr;
+            if (h_reply_) { cudaFreeHost(h_reply_); h_reply_ = nullptr; }
         }
         host_regs_.clear();
     }
@@ -18653,6 +18657,7 @@ class cuda_backend final : public backend {
                         rows_.insert(rows_.end(), logits_tmp_.begin(), logits_tmp_.end());
                     }
                 } else {
+                    defer_next_ = (h_reply_ != nullptr && sub_mode == logits_mode::none && !save_vw);
                     run_tokens_batch(st, sub_tok, sub_embd, (int) tb, sub_mode, logits_tmp_, save_vw, nullptr, opt.ablate);
                     if (sub_mode != logits_mode::none && !logits_tmp_.empty()) {
                         rows_.insert(rows_.end(), logits_tmp_.begin(), logits_tmp_.end());
@@ -18669,6 +18674,7 @@ class cuda_backend final : public backend {
             }
             if (opt.progress && !opt.progress(done, in.n)) { break; }
         }
+        if (pend_.on) { finish_pending(); }  // MAYA_NC_SPLIT_PIPE: the last deferred chunk's reply
         r.n_done = done;
         const bool got_fast = (opt.nucleus_out && !opt.nucleus_out->empty()) || (opt.top_out && !opt.top_out->empty());
         if (done == in.n && !want_argmax && !got_fast && opt.logits_out && opt.logits != logits_mode::none) {
@@ -19199,9 +19205,16 @@ class cuda_backend final : public backend {
         return h;
     }
 
-    // Front: one request, one reply. out (out_n bytes) receives the reply payload.
+    // Front: one request, one reply. out (out_n bytes) receives the reply payload. A deferred prompt chunk's reply
+    // (MAYA_NC_SPLIT_PIPE) is taken first, so the wire keeps request, reply, request, reply.
     void net_call(net::op o, int32_t a, int32_t b = 0, int32_t c = 0, int64_t pos = 0, const void * pay = nullptr,
                   uint64_t n = 0, void * out = nullptr, uint64_t out_n = 0) {
+        if (pend_.on) { finish_pending(); }
+        net_send(o, a, b, c, pos, pay, n);
+        net_recv(out, out_n);
+    }
+
+    void net_send(net::op o, int32_t a, int32_t b, int32_t c, int64_t pos, const void * pay, uint64_t n) {
         net::msg_head h;
         h.op = (uint32_t) o;
         h.a = a;
@@ -19209,8 +19222,6 @@ class cuda_backend final : public backend {
         h.c = c;
         h.pos = pos;
         h.n = n;
-        net::reply_head r;
-        std::string msg;
         if (fake_) {
             // answer from the record: the same request must come next
             net::msg_head rh;
@@ -19221,6 +19232,21 @@ class cuda_backend final : public backend {
                                   (long long) h.pos, (unsigned long long) h.n));
             }
             if (rh.n && fskip(fake_, rh.n) != 0) { throw error("split record: truncated"); }
+            return;
+        }
+        net_t0_ = std::chrono::steady_clock::now();
+        net_->send_all(&h, sizeof(h));
+        if (n) { net_->send_all(pay, (size_t) n); }
+        if (rec_) {  // the request now
+            std::fwrite(&h, sizeof(h), 1, rec_);
+            if (n) { std::fwrite(pay, 1, (size_t) n, rec_); }
+        }
+    }
+
+    void net_recv(void * out, uint64_t out_n) {
+        net::reply_head r;
+        std::string msg;
+        if (fake_) {
             if (std::fread(&r, sizeof(r), 1, fake_) != 1) { throw error("split record: truncated"); }
             if (r.status != 0) {
                 msg.resize((size_t) r.n);
@@ -19234,13 +19260,6 @@ class cuda_backend final : public backend {
             if (r.status != 0) { throw error("split back (recorded): " + msg); }
             return;
         }
-        const auto t0 = std::chrono::steady_clock::now();
-        net_->send_all(&h, sizeof(h));
-        if (n) { net_->send_all(pay, (size_t) n); }
-        if (rec_) {  // the request now: the front receives the reply into the same buffer it sent (h_streams_)
-            std::fwrite(&h, sizeof(h), 1, rec_);
-            if (n) { std::fwrite(pay, 1, (size_t) n, rec_); }
-        }
         net_->recv_all(&r, sizeof(r));
         if (r.status != 0) {
             msg.resize((size_t) r.n);
@@ -19252,9 +19271,9 @@ class cuda_backend final : public backend {
             }
             if (out_n) { net_->recv_all(out, (size_t) out_n); }
         }
-        if (rec_) {
+        if (rec_) {  // (for a deferred chunk this time includes the front's next chunk)
             const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now() - t0).count();
+                                   std::chrono::steady_clock::now() - net_t0_).count();
             std::fwrite(&r, sizeof(r), 1, rec_);
             if (r.status != 0) {
                 if (r.n) { std::fwrite(msg.data(), 1, msg.size(), rec_); }
@@ -19265,6 +19284,68 @@ class cuda_backend final : public backend {
             std::fflush(rec_);
         }
         if (r.status != 0) { throw error("split back: " + msg); }
+    }
+
+    // flash-local MAYA_NC_SPLIT_PIPE=1 (after Xolotl's STRATA_SPLIT_PRELUDE): a prompt chunk that needs no logits is
+    // sent to the back and its reply is taken only after the front has run its layers for the next chunk, so the
+    // two machines work at the same time. The reply then goes through what run_tokens_batch does after the back for a
+    // chunk without logits: the head's hidden state for MTP (last_h) and the MTP block's own pass over the chunk.
+    struct pending_run {
+        bool on = false;
+        SeqGpu * st = nullptr;
+        const int32_t * tokens = nullptr;
+        const float * embd = nullptr;
+        int T = 0;
+        int64_t pos0 = 0;
+    };
+    pending_run pend_;
+    bool defer_next_ = false;            // set by append() for the next run_tokens_batch call
+    float * h_reply_ = nullptr;          // pinned, batch_max_ streams: a deferred chunk's reply
+    std::chrono::steady_clock::time_point net_t0_{};
+
+    void finish_pending() {
+        pending_run p = pend_;
+        pend_.on = false;
+        const size_t stream_bytes = (size_t) p.T * (size_t) S_ * (size_t) E_ * sizeof(float);
+        const auto pt_n0 = std::chrono::steady_clock::now();
+        net_recv(h_reply_, stream_bytes);
+        if (g_prefill_timing.on) { g_prefill_timing.net_us += nc_us_since(pt_n0); ++g_prefill_timing.net_calls; }
+        if (!mtp_) { return; }  // no logits and no MTP: run_tokens_batch does nothing more with the reply
+        SeqGpu & st = *p.st;
+        const int T = p.T;
+        const int64_t pos0 = p.pos0;
+        const int32_t * tokens = p.tokens;
+        const float * embd = p.embd;
+        const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
+        DevCtx & d = devs_[0];
+        cudaSetDevice(d.runtime);
+        NCCK(cudaMemcpyAsync(d.ws.streams, h_reply_, stream_bytes, cudaMemcpyHostToDevice, st0));
+        launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, st0);
+        NCCK(cudaMemcpyAsync(st.last_h, d.ws.hidden + (size_t) (T - 1) * E_, (size_t) E_ * sizeof(float),
+                             cudaMemcpyDeviceToDevice, st0));
+        // the same MTP step as run_tokens_batch (save_vw is false for a deferred chunk)
+        const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow && T == 1 &&
+                                    !mtp_layer_.has_helper);
+        if (can_defer_mtp) {
+            st.mtp_pend_toks.assign(tokens, tokens + T);
+            st.mtp_pend_from_pos0 = (pos0 == 0);
+        } else if (pos0 == 0) {
+            if (T > 1) {
+                NCCK(cudaMemcpyAsync(d.ws.streams, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+                run_mtp_batch(st, tokens ? tokens + 1 : nullptr, embd ? embd + E_ : nullptr,
+                              d.ws.streams, T - 1, false, nullptr, false);
+            }
+        } else {
+            NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+            if (T > 1) {
+                NCCK(cudaMemcpyAsync(d.ws.streams + E_, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+            }
+            run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
+        }
+        cudaSetDevice(d.runtime);
+        NCCK(cudaStreamSynchronize(st0));
     }
 
     static int fskip(std::FILE * f, uint64_t n) {
@@ -27394,6 +27475,10 @@ class cuda_backend final : public backend {
                 }
             }
         } pt_bg{T};
+        const bool defer_now = defer_next_ && net_ && !net_out_ && lmode == logits_mode::none && !save_vw &&
+                               !ablate && argmax_out == nullptr && h_reply_ != nullptr;
+        defer_next_ = false;
+        bool deferred = false;
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
                                 nuc_out, nuc_top_k, nuc_top_p, nuc_min_p);
@@ -27725,6 +27810,18 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(cur_st));
                 if (net_out_) {
                     std::memcpy(net_out_, h_streams_, stream_bytes);
+                } else if (defer_now) {
+                    // front, MAYA_NC_SPLIT_PIPE: take the previous chunk's reply, send this one, and return; its reply
+                    // is taken by the next request (finish_pending)
+                    if (pend_.on) { finish_pending(); }
+                    net_send(net::op::run, st.id, T, 0, pos0, h_streams_, stream_bytes);
+                    pend_.on = true;
+                    pend_.st = &st;
+                    pend_.tokens = tokens;
+                    pend_.embd = embd;
+                    pend_.T = T;
+                    pend_.pos0 = pos0;
+                    deferred = true;
                 } else {
                     // front: the back runs the remaining layers; its streams come back for the head
                     const auto pt_n0 = std::chrono::steady_clock::now();
@@ -27737,6 +27834,7 @@ class cuda_backend final : public backend {
             }
             st.len = pos0 + T;
         }
+        if (deferred) { return; }
         if (lmode != logits_mode::none || mtp_) {
             DevCtx & d = devs_[0];
             const cudaStream_t head_st = used_graph_head ? d.stream : st0;
