@@ -775,6 +775,15 @@ int run(int argc, char ** argv) {
             c.n_seq_max = std::max(1, a.parallel);
             c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
             c.kv = a.kv;
+            // flash-local: the network layer split keeps every position's K/V on both machines; the streamed ring
+            // (v1.2.29 --kv-streaming auto) is off there (12/19: on, the front streamed past 32K and the answers broke)
+            {
+                const char * lr = std::getenv("MAYA_NC_LAYER_RANGE");
+                if (lr && *lr && a.kv_streaming != "off") {
+                    if (a.kv_streaming == "on") { return fail("--kv-streaming on does not work with the layer split (MAYA_NC_LAYER_RANGE)", 2); }
+                    a.kv_streaming = "off";
+                }
+            }
             c.kv_streaming = a.kv_streaming;
             c.kv_resident = a.kv_resident;
             c.vram_reserve_set = a.reserve_gb_given;

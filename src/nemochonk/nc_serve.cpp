@@ -588,10 +588,25 @@ struct prompt_plan {
     std::vector<std::vector<float>>                   spliced;    // spliced [IMG]/[IMG_BREAK]/[IMG_END] rows
     std::vector<int32_t>                              token_pos;  // every token's position (a picture was read)
     std::string                                       signature;  // the pictures and where they sit ("" : none)
+    // flash-local: what the conversation state is matched by - the prompt's ids, a picture's span replaced by keys
+    // made from its pixels (negative, never a token), so a prefix with the same pictures is reused and one with
+    // another picture of the same size (the same [IMG] ids) is not. Empty: no pictures (the ids themselves).
+    std::vector<int32_t>                              keys;
+    // flash-local: pictures laid out but not yet read by the tower (plan_fill reads only the ones past the reuse)
+    struct pending_pic {
+        size_t      piece = 0;      // its piece in pieces
+        size_t      pic   = 0;      // its index in pics
+        int64_t     p0    = 0;      // the text position it starts at
+        int32_t     nx = 0, ny = 0;
+        bool        breaks = false;
+    };
+    std::vector<mmi1_picture>                         pics;
+    std::vector<pending_pic>                          pending;
     int64_t                                           n = 0;
     // The position the first token of the answer takes (-1: linear, one past the sequence's last position).
     int32_t next_pos = -1;
-    bool has_pictures() const { return !held.empty(); }
+    bool has_pictures() const { return !pending.empty(); }
+    const std::vector<int32_t> & match(const std::vector<int32_t> & ids) const { return keys.empty() ? ids : keys; }
 };
 
 // A picture's bytes, as the key of the rows the tower made of it (a conversation sends its pictures with every turn).
@@ -1733,7 +1748,7 @@ struct serve_session::impl {
                                            : "--mmproj could not be used: " + opt.vision_off) +
                    "); send the prompt with GEN";
         }
-        std::vector<mmi1_picture> pics;
+        std::vector<mmi1_picture> & pics = plan.pics;
         try {
             pics = vision_read_mmi1(r.pictures);
         } catch (const std::exception & e) {
@@ -1745,8 +1760,12 @@ struct serve_session::impl {
         std::sort(pics.begin(), pics.end(),
                   [](const mmi1_picture & a, const mmi1_picture & b) { return a.start < b.start; });
         const int64_t n_embd = (int64_t) be.info().n_embd;
+        const int32_t factor = (int32_t) opt.vision_proj->hp().factor();
+        const bool use_breaks = opt.image_break >= 0 && opt.image_end >= 0 &&
+                                (int64_t) opt.image_break_embd.size() == n_embd &&
+                                (int64_t) opt.image_end_embd.size() == n_embd;
         plan.spliced.reserve(pics.size());
-        plan.token_pos.resize((size_t) plan.n);  // every input's t position (the text's are the tokens' positions)
+        plan.keys = r.ids;
         int64_t next   = 0;                      // the position the next input gets
         int64_t cursor = 0;
         std::string sig;
@@ -1765,29 +1784,23 @@ struct serve_session::impl {
                                                          nullptr});
                 next += p.start - cursor;
             }
-            std::shared_ptr<const vision_output> out;
-            try {
-                out = rows_for(p.image, (int32_t) next);
-            } catch (const std::exception & e) {
-                return std::string("GENI: ") + e.what();
+            if (p.image.width <= 0 || p.image.height <= 0) {
+                return strf("GENI: picture %zu has no pixels", i + 1);
             }
-            const int64_t nx = (int64_t) out->nx;
-            const int64_t ny = (int64_t) out->ny;
-            const int64_t rows = out->n_rows();
-            if (out->n_embd != n_embd) {
-                return strf("GENI: the vision tower gave rows of %d, the text model reads %lld", out->n_embd,
-                            (long long) n_embd);
-            }
-            const bool use_breaks = opt.image_break >= 0 && opt.image_end >= 0 &&
-                                    (int64_t) opt.image_break_embd.size() == n_embd &&
-                                    (int64_t) opt.image_end_embd.size() == n_embd;
-            const int64_t span_len = use_breaks ? out->n_span_tokens() : rows;
-            if (p.start + span_len > plan.n) {
+            // the tower's own geometry (vision_target_size, then factor-sized merged tokens): the span is known
+            // without reading the picture
+            const image_size tgt = vision_target_size(p.image.width, p.image.height, factor,
+                                                      (int32_t) opt.vision_proj->hp().image_size);
+            const int64_t nx = (int64_t) tgt.width / factor;
+            const int64_t ny = (int64_t) tgt.height / factor;
+            const int64_t rows = nx * ny;
+            const int64_t span_len = use_breaks ? ny * (nx + 1) : rows;
+            if (rows <= 0 || p.start + span_len > plan.n) {
                 return strf("GENI: picture %zu needs %lld tokens from %lld; the prompt's ids hold %lld",
                             i + 1, (long long) span_len, (long long) p.start, (long long) (plan.n - p.start));
             }
-            if (use_breaks) {
-                if (opt.image_token >= 0) {
+            if (opt.image_token >= 0) {
+                if (use_breaks) {
                     for (int64_t rr = 0; rr < ny; ++rr) {
                         const int64_t base = p.start + rr * (nx + 1);
                         for (int64_t cc = 0; cc < nx; ++cc) {
@@ -1804,19 +1817,7 @@ struct serve_session::impl {
                                         r.ids[(size_t) (base + nx)]);
                         }
                     }
-                }
-                std::vector<float> sp((size_t) (span_len * n_embd));
-                for (int64_t rr = 0; rr < ny; ++rr) {
-                    const float * src_row = out->embd.data() + (size_t) (rr * nx * n_embd);
-                    float *       dst_row = sp.data() + (size_t) (rr * (nx + 1) * n_embd);
-                    std::memcpy(dst_row, src_row, (size_t) (nx * n_embd) * sizeof(float));
-                    const float * sep = (rr + 1 < ny) ? opt.image_break_embd.data() : opt.image_end_embd.data();
-                    std::memcpy(dst_row + (size_t) (nx * n_embd), sep, (size_t) n_embd * sizeof(float));
-                }
-                plan.spliced.push_back(std::move(sp));
-                plan.pieces.push_back(prompt_plan::piece{p.start, span_len, nullptr, plan.spliced.back().data(), nullptr});
-            } else {
-                if (opt.image_token >= 0) {
+                } else {
                     for (int64_t k = 0; k < rows; ++k) {
                         if (r.ids[(size_t) (p.start + k)] != opt.image_token) {
                             return strf("GENI: the prompt's ids from %lld are not the picture's image tokens (id %d); "
@@ -1825,10 +1826,25 @@ struct serve_session::impl {
                         }
                     }
                 }
-                plan.pieces.push_back(prompt_plan::piece{p.start, rows, nullptr, out->embd.data(), nullptr});
             }
-            plan.held.push_back(out);
-            sig += strf("%016llx@%lld;", (unsigned long long) picture_digest(p.image), (long long) next);
+            const uint64_t dg = picture_digest(p.image);
+            for (int64_t k = 0; k < span_len; ++k) {  // keys: the picture's pixels and the place in its span
+                uint64_t x = dg + 0x9E3779B97F4A7C15ull * (uint64_t) (k + 1);
+                x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+                x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+                x ^= x >> 31;
+                plan.keys[(size_t) (p.start + k)] = -2 - (int32_t) (x & 0x3FFFFFFFull);
+            }
+            prompt_plan::pending_pic pp;
+            pp.piece  = plan.pieces.size();
+            pp.pic    = i;
+            pp.p0     = next;
+            pp.nx     = (int32_t) nx;
+            pp.ny     = (int32_t) ny;
+            pp.breaks = use_breaks;
+            plan.pending.push_back(pp);
+            plan.pieces.push_back(prompt_plan::piece{p.start, span_len, nullptr, nullptr, nullptr});
+            sig += strf("%016llx@%lld;", (unsigned long long) dg, (long long) next);
             if (span_len > INT32_MAX - next) {
                 return strf("GENI: picture %zu does not fit the positions an answer has", i + 1);
             }
@@ -1840,6 +1856,49 @@ struct serve_session::impl {
         }
         plan.signature = sig;
         plan.next_pos  = -1;  // NemoChonk is NoPE (linear sequence positions)
+        return "";
+    }
+
+    // flash-local: the tower reads the pictures the prompt reads past `reused` (a picture inside the reused prefix
+    // is in the state already: it costs nothing, not even the tower). Returns "" or the reason the request fails.
+    std::string plan_fill(prompt_plan & plan, int64_t reused) {
+        const int64_t n_embd = (int64_t) be.info().n_embd;
+        for (const prompt_plan::pending_pic & pp : plan.pending) {
+            prompt_plan::piece & pc = plan.pieces[pp.piece];
+            if (pc.at + pc.n <= reused || pc.embd != nullptr) {
+                continue;
+            }
+            std::shared_ptr<const vision_output> out;
+            try {
+                out = rows_for(plan.pics[pp.pic].image, (int32_t) pp.p0);
+            } catch (const std::exception & e) {
+                return std::string("GENI: ") + e.what();
+            }
+            if (out->n_embd != n_embd) {
+                return strf("GENI: the vision tower gave rows of %d, the text model reads %lld", out->n_embd,
+                            (long long) n_embd);
+            }
+            if (out->nx != pp.nx || out->ny != pp.ny) {
+                return strf("GENI: the vision tower gave %d x %d tokens for picture %zu, its layout has %d x %d",
+                            out->nx, out->ny, pp.pic + 1, pp.nx, pp.ny);
+            }
+            const int64_t nx = pp.nx, ny = pp.ny;
+            if (pp.breaks) {
+                std::vector<float> sp((size_t) (ny * (nx + 1) * n_embd));
+                for (int64_t rr = 0; rr < ny; ++rr) {
+                    const float * src_row = out->embd.data() + (size_t) (rr * nx * n_embd);
+                    float *       dst_row = sp.data() + (size_t) (rr * (nx + 1) * n_embd);
+                    std::memcpy(dst_row, src_row, (size_t) (nx * n_embd) * sizeof(float));
+                    const float * sep = (rr + 1 < ny) ? opt.image_break_embd.data() : opt.image_end_embd.data();
+                    std::memcpy(dst_row + (size_t) (nx * n_embd), sep, (size_t) n_embd * sizeof(float));
+                }
+                plan.spliced.push_back(std::move(sp));  // (reserved: the pointers into it stay)
+                pc.embd = plan.spliced.back().data();
+            } else {
+                pc.embd = out->embd.data();
+            }
+            plan.held.push_back(out);
+        }
         return "";
     }
 
@@ -1914,11 +1973,15 @@ struct serve_session::impl {
                 ao.cvec   = cvec_on;
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
-                // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
-                const bool pictures_differ = (plan.has_pictures() || !last_picture_sig.empty()) &&
-                                             plan.signature != last_picture_sig;
-                reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
-                                               opt.no_reuse || r.cold || pictures_differ);
+                // flash-local: the state is matched by keys that hold the pictures (prompt_plan::keys): a prefix
+                // with the same pictures goes on, a picture that differs ends the reuse where it starts
+                reused            = cv.prepare(plan.match(r.ids), r.marks, ao.snap_at, opt.no_reuse || r.cold);
+                {
+                    const std::string fill_why = plan_fill(plan, reused);
+                    if (!fill_why.empty()) {
+                        throw error(fill_why);
+                    }
+                }
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
@@ -1957,7 +2020,7 @@ struct serve_session::impl {
                         return stopped_by == halt::none && !out_broken;
                     };
                     const append_result ar = be.append(seq, pin, ao);
-                    cv.read(r.ids, pc.at + skip, ar.n_done, ar.snaps);
+                    cv.read(plan.match(r.ids), pc.at + skip, ar.n_done, ar.snaps);
                     read += ar.n_done;
                     done_before += ar.n_done;
                     quiet = stopped_by != halt::none || out_broken || ar.n_done != pin.n;
@@ -1980,6 +2043,9 @@ struct serve_session::impl {
 
                     // the answer: rounds of the decode loop, each one append (the pending token and its drafts)
                     std::vector<int32_t> live = cv.live();  // what the sequence holds; the decoder keeps it true
+                    for (size_t i = 0; i < live.size() && i < r.ids.size(); ++i) {
+                        if (live[i] < 0) { live[i] = r.ids[i]; }  // (a picture's keys: the decoder sees its ids)
+                    }
                     st_written.clear();
                     st_on = !r.starts.empty();
                     // the soft close (6.4): past think_soft, a boundary token (one in think_stop, or one in think_weak
@@ -2327,8 +2393,11 @@ struct serve_session::impl {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
-            const bool other = (s.plan.has_pictures() || !s.picture_sig.empty()) && s.plan.signature != s.picture_sig;
-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
+            s.reused   = s.cv->prepare(s.plan.match(s.r.ids), s.r.marks, s.snap_at, opt.no_reuse || s.r.cold);
+            const std::string fill_why = plan_fill(s.plan, s.reused);
+            if (!fill_why.empty()) {
+                throw error(fill_why);
+            }
             s.prepared = true;
             s.picture_sig = s.plan.signature;
         }
@@ -2366,7 +2435,7 @@ struct serve_session::impl {
         snaps_between(s.snap_at, off, off + chunk, ao.snap_at);
         s.logits.clear();
         const append_result ar = be.append(s.cv->seq(), pin, ao);
-        s.cv->read(s.r.ids, off, ar.n_done, ar.snaps);
+        s.cv->read(s.plan.match(s.r.ids), off, ar.n_done, ar.snaps);
         s.off += ar.n_done;
         s.read      = s.off;
         s.prompt_ms = ms_between(s.t0, clk::now());
