@@ -1,5 +1,5 @@
 {
- "_": "NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52 -MaxContext 32768) on port 5152. MTP drafter on the front.",
+ "_": "NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52, -MaxContext = this --max-context) on port 5152. MTP drafter on the front. 12/20 prompt speed: --reserve-gb 2 (prompt batch 2048), MAYA_NC_RAM_REGISTER=1 (the 3090 layers RAM experts page-locked, DMA staging), MAYA_NC_SPLIT_PIPE=1 (front and back at once); the back with MAYA_NC_RAM_REGISTER_BACK=0 (back.ps1 default). 12/20 cut 34 -> 30: with the MTP block the front had 1636 experts on SSD, and any SSD expert caps the prompt batch at 64 (44 tok/s in pi); the PC takes 3 more MoE layers (-RamGb 84).",
  "exe": "/root/maya/build-split/maya-nemochonk",
  "backend": "cuda",
  "gpu": [
@@ -12,7 +12,7 @@
   "--model",
   "/root/models/nemochonk-flash-MXFP4-q8_0/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
   "--max-context",
-  "32768",
+  "131072",
   "--kv",
   "f16",
   "--gpus",
@@ -22,7 +22,9 @@
   "--ram-gb",
   "99",
   "--drafting",
-  "mtp"
+  "mtp",
+  "--reserve-gb",
+  "2"
  ],
  "cwd": "/root/maya",
  "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
@@ -37,8 +39,10 @@
  "reasoning_effort": "high",
  "env": {
   "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-  "MAYA_NC_LAYER_RANGE": "0:34",
-  "MAYA_NC_SPLIT_LISTEN": "5152"
+  "MAYA_NC_LAYER_RANGE": "0:30",
+  "MAYA_NC_SPLIT_LISTEN": "5152",
+  "MAYA_NC_RAM_REGISTER": "1",
+  "MAYA_NC_SPLIT_PIPE": "1"
  },
  "log": "/root/maya/nemochonk-flash-mx-split-mtp.log"
 }

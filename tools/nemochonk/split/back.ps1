@@ -28,6 +28,9 @@ if ($Replay) {
     $env:MAYA_NC_SPLIT_CONNECT = $Front
 }
 if ($KeepWarm -gt 0) { $env:MAYA_NC_GPU_KEEPWARM = "$KeepWarm" }
+# 12/20: the 5080's RAM experts page-locked so the prompt's staged experts go by DMA (back 9.3 -> 6.5 s on 8k);
+# set MAYA_NC_RAM_REGISTER_BACK="" to turn it off
+if ($null -eq $env:MAYA_NC_RAM_REGISTER_BACK) { $env:MAYA_NC_RAM_REGISTER_BACK = "0" }
 if ($Trace) { $env:MAYA_NC_SPLIT_TRACE = "1" } else { Remove-Item Env:MAYA_NC_SPLIT_TRACE -ErrorAction SilentlyContinue }
 $exe = "C:\LLM\maya-flash\build-win\maya-nemochonk.exe"
 python C:\LLM\ds41-split\guard.py --min-free-gb 12 --interval 1 --log "$Log.mem" -- `
