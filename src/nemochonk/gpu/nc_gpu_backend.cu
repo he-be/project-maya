@@ -28416,9 +28416,6 @@ class cuda_backend final : public backend {
                 auto & x = g_prefill_timing.d[std::min(7, (int) l.di)];
                 x.calls += 1; x.toks += T; x.route_us += pt_route; x.cpu_us += pt_cpu;
                 x.cpu_exps += n_cpu_u; x.cpu_pairs += c_tot; x.stage_exps += n_stage_u; x.stage_pairs += s_tot;
-#if !defined(MAYA_USE_SYCL)
-                x.stage_us += gpu_stage_us;
-#endif
                 x.gpu_exps += n_gpu_u; x.gpu_pairs += g_tot;
                 x.tail_us += nc_us_since(pt_lanes0) - pt_cpu;  // lanes' wall beyond the CPU lane (waiting on staging)
             }
