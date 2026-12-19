@@ -15927,14 +15927,28 @@ class cuda_backend final : public backend {
                                         host_plain_allocs_.push_back(l.up_ram_parts[X]);
                                         host_plain_allocs_.push_back(l.dn_ram_parts[X]);
                                     }
-                                    // flash-local: MAYA_NC_RAM_REGISTER=1 page-locks the RAM experts so the prompt's
+                                    // flash-local: MAYA_NC_RAM_REGISTER=<devices> page-locks the RAM experts so the prompt's
                                     // staged experts go to the GPU by DMA straight from here (no memcpy into the
                                     // staging buffer on one CPU thread, which ran at ~5 GB/s and took memory bandwidth
                                     // from the CPU lane)
-                                    if (nh == 1 && env_flag("MAYA_NC_RAM_REGISTER") == 1) {
+                                    // The value lists the devices (their order in --gpus) whose layers get it, e.g. "1":
+                                    // registered for that device only (no Portable: a Portable registration of 93 GiB
+                                    // cost both GPUs enough memory to halve the prompt batch), and a device on a slow
+                                    // link (the V100 on PCIe 3.0 x4) gains nothing from it.
+                                    bool reg_here = false;
+                                    if (const char * rv = std::getenv("MAYA_NC_RAM_REGISTER"); rv && *rv && nh == 1) {
+                                        for (const char * c = rv; *c; ++c) {
+                                            if (*c >= '0' && *c <= '9' && (c[1] == 0 || c[1] == ',') && (c == rv || c[-1] == ',')
+                                                && (*c - '0') == (int) l.di) { reg_here = true; }
+                                        }
+                                    }
+                                    if (reg_here) {
                                         const size_t ubr = (size_t) n_ram * (size_t) up_ps, dbr = (size_t) n_ram * (size_t) dn_ps;
-                                        if (cudaHostRegister(l.up_ram_parts[0], ubr, cudaHostRegisterPortable) == cudaSuccess) {
-                                            if (cudaHostRegister(l.dn_ram_parts[0], dbr, cudaHostRegisterPortable) == cudaSuccess) {
+                                        int prev_dev = 0;
+                                        cudaGetDevice(&prev_dev);
+                                        cudaSetDevice(devs_[(size_t) l.di].runtime);
+                                        if (cudaHostRegister(l.up_ram_parts[0], ubr, cudaHostRegisterDefault) == cudaSuccess) {
+                                            if (cudaHostRegister(l.dn_ram_parts[0], dbr, cudaHostRegisterDefault) == cudaSuccess) {
                                                 l.ram_registered = true;
                                                 ram_registered_.push_back(l.up_ram_parts[0]);
                                                 ram_registered_.push_back(l.dn_ram_parts[0]);
@@ -15946,6 +15960,7 @@ class cuda_backend final : public backend {
                                         } else {
                                             (void) cudaGetLastError();
                                         }
+                                        cudaSetDevice(prev_dev);
                                     }
                                     l.ram_n_parts    = nh;
                                     l.up_part_stride = up_ps;
