@@ -1130,7 +1130,10 @@ int run(int argc, char ** argv) {
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
     so.keep_min = keep_min;
-    if (keep_on) {
+    // flash-local: on the network layer split the back's part of a kept conversation lives in the back's RAM only, so
+    // a file of kept conversations could not be taken back after a restart: none is written
+    const char * split_lr = std::getenv("MAYA_NC_LAYER_RANGE");
+    if (keep_on && !(split_lr && *split_lr)) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),

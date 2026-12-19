@@ -22626,7 +22626,159 @@ class cuda_backend final : public backend {
         load_fixed(st, it->second.bytes);
     }
     uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
-    bool state_io() const override { return false; }
+    // flash-local: conversations set aside as bytes (nc_convo kept conversations), non-TP and without KV streaming:
+    // the fixed state (serialize_fixed), every attention layer's K/V/index rows up to the sequence's length, the MTP
+    // layer's rows and hidden rows; on the network split the back keeps its part under a handle (written here).
+    bool state_io() const override {
+        static const bool on = env_flag("MAYA_NC_STATE_IO") == 1;
+        return on && state_io_ok();
+    }
+    bool state_io_ok() const { return !tp_ && !kv_stream_on_ && !kv_auto_; }
+    struct KvRowBytes { size_t k = 0, v = 0, i = 0; };
+    KvRowBytes kv_rows_of(int kv_mode) const {
+        KvRowBytes r;
+        r.k = kv_row_bytes(kv_mode, D_);
+        r.v = kv_row_bytes(kv_mode, Vd_);
+        r.i = kv_row_bytes(idx_kv_mode(), Id_);
+        return r;
+    }
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        auto * self = const_cast<cuda_backend *>(this);
+        self->seq_write_impl(seq, out);
+    }
+    void seq_write_impl(int32_t seq, std::vector<uint8_t> & out) {
+        need(seq);
+        if (!state_io_ok()) { throw error("cuda backend: this backend does not write states"); }
+        SeqGpu & st = *seqs_[(size_t) seq];
+        if (mtp_) { flush_mtp_pipe(st); }
+        if (st.vw_active) { throw error("seq_write: a verify window is open"); }
+        int64_t handle = 0;
+        if (net_) { net_call(net::op::seq_save, seq, 0, 0, 0, nullptr, 0, &handle, sizeof(handle)); }
+        out.clear();
+        auto put = [&](const void * p, size_t n) { out.insert(out.end(), (const uint8_t *) p, (const uint8_t *) p + n); };
+        auto u64 = [&](uint64_t v) { put(&v, 8); };
+        const uint32_t magic = 0x5153434Eu;  // NCSQ
+        put(&magic, 4);
+        u64((uint64_t) st.len);
+        u64((uint64_t) handle);
+        const std::vector<uint8_t> fixed = serialize_fixed(st);
+        u64(fixed.size());
+        put(fixed.data(), fixed.size());
+        const KvRowBytes rb = kv_rows_of(st.kv_mode);
+        auto put_kv = [&](const SeqGpu::KvSt & kv) {
+            u64((uint64_t) kv.n);
+            const size_t n = (size_t) kv.n;
+            const size_t at = out.size();
+            out.resize(at + n * (rb.k + rb.v + rb.i));
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (n) {
+                NCCK(cudaMemcpy(out.data() + at, kv.k, n * rb.k, cudaMemcpyDeviceToHost));
+                NCCK(cudaMemcpy(out.data() + at + n * rb.k, kv.v, n * rb.v, cudaMemcpyDeviceToHost));
+                NCCK(cudaMemcpy(out.data() + at + n * (rb.k + rb.v), kv.idx_k, n * rb.i, cudaMemcpyDeviceToHost));
+            }
+        };
+        u64((uint64_t) st.kv.size());
+        for (const auto & kv : st.kv) { put_kv(kv); }
+        u64(mtp_ ? 1u : 0u);
+        if (mtp_) {
+            put_kv(st.mtp_kv);
+            std::vector<float> h((size_t) E_ * 2);
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaMemcpy(h.data(), st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
+            NCCK(cudaMemcpy(h.data() + E_, st.draft_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
+            put(h.data(), h.size() * sizeof(float));
+        }
+    }
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        need(seq);
+        if (!state_io_ok()) { throw error("cuda backend: this backend does not read states"); }
+        SeqGpu & st = *seqs_[(size_t) seq];
+        size_t off = 0;
+        auto get = [&](void * p, size_t k) {
+            if (k > n - off) { throw error("seq_read: truncated"); }
+            std::memcpy(p, data + off, k);
+            off += k;
+        };
+        auto u64 = [&]() { uint64_t v = 0; get(&v, 8); return v; };
+        uint32_t magic = 0;
+        get(&magic, 4);
+        if (magic != 0x5153434Eu) { throw error("seq_read: not a sequence state"); }
+        const int64_t len = (int64_t) u64();
+        const int64_t handle = (int64_t) u64();
+        if (len <= 0 || len > n_ctx_) { throw error("seq_read: bad length"); }
+        if ((net_ != nullptr) != (handle != 0)) { throw error("seq_read: the state is from another split layout"); }
+        if (net_) { net_call(net::op::seq_load, seq, 0, 0, handle); }  // (first: a back that lost it refuses)
+        const uint64_t fixed_n = u64();
+        if (fixed_n > n - off) { throw error("seq_read: truncated"); }
+        std::vector<uint8_t> fixed(data + off, data + off + fixed_n);
+        off += (size_t) fixed_n;
+        const KvRowBytes rb = kv_rows_of(st.kv_mode);
+        auto get_kv = [&](SeqGpu::KvSt & kv) {
+            const uint64_t rows = u64();
+            if ((int64_t) rows > n_ctx_) { throw error("seq_read: bad rows"); }
+            const size_t r = (size_t) rows;
+            if (r * (rb.k + rb.v + rb.i) > n - off) { throw error("seq_read: truncated"); }
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (r) {
+                NCCK(cudaMemcpy(kv.k, data + off, r * rb.k, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(kv.v, data + off + r * rb.k, r * rb.v, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(kv.idx_k, data + off + r * (rb.k + rb.v), r * rb.i, cudaMemcpyHostToDevice));
+            }
+            off += r * (rb.k + rb.v + rb.i);
+            kv.n = (int64_t) rows;
+        };
+        if (u64() != st.kv.size()) { throw error("seq_read: another layer layout"); }
+        st.vw_active = false;
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
+        for (auto & kv : st.kv) { get_kv(kv); }
+        if (u64() != (mtp_ ? 1u : 0u)) { throw error("seq_read: MTP mode mismatch"); }
+        if (mtp_) {
+            get_kv(st.mtp_kv);
+            std::vector<float> h((size_t) E_ * 2);
+            get(h.data(), h.size() * sizeof(float));
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaMemcpy(st.prev_h, h.data(), (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(st.draft_h, h.data() + E_, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        st.len = len;
+        load_fixed(st, fixed);
+        clear_tp_graphs();
+    }
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        auto * self = const_cast<cuda_backend *>(this);
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        int64_t handle = 0;
+        if (net_) { self->net_call(net::op::rp_save, 0, rp, 0, 0, nullptr, 0, &handle, sizeof(handle)); }
+        out.clear();
+        auto put = [&](const void * p, size_t n) { out.insert(out.end(), (const uint8_t *) p, (const uint8_t *) p + n); };
+        const uint32_t magic = 0x5052434Eu;  // NCRP
+        put(&magic, 4);
+        const uint64_t pos = (uint64_t) it->second.pos, nb = it->second.bytes.size();
+        put(&pos, 8);
+        put(&handle, 8);
+        put(&nb, 8);
+        put(it->second.bytes.data(), it->second.bytes.size());
+    }
+    restore_point rp_read(const uint8_t * data, size_t n) override {
+        if (n < 28) { throw error("rp_read: truncated"); }
+        uint32_t magic = 0;
+        uint64_t pos = 0, nb = 0;
+        int64_t handle = 0;
+        std::memcpy(&magic, data, 4);
+        std::memcpy(&pos, data + 4, 8);
+        std::memcpy(&handle, data + 12, 8);
+        std::memcpy(&nb, data + 20, 8);
+        if (magic != 0x5052434Eu || nb != n - 28) { throw error("rp_read: not a restore point"); }
+        if ((net_ != nullptr) != (handle != 0)) { throw error("rp_read: the point is from another split layout"); }
+        const int32_t id = next_rp_++;
+        if (net_) { net_call(net::op::rp_load, 0, id, 0, handle); }
+        RpData & d = rps_[id];
+        d.pos = (int64_t) pos;
+        d.bytes.assign(data + 28, data + n);
+        return restore_point{id, (int64_t) pos, (uint64_t) nb};
+    }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
         std::vector<float> p;
@@ -23225,6 +23377,46 @@ class cuda_backend final : public backend {
                     break;
                 }
                 case net::op::window_keep: window_keep(h.a, h.pos); break;
+                case net::op::seq_save: {
+                    std::vector<uint8_t> b;
+                    seq_write_impl(h.a, b);
+                    const int64_t id = store_put(std::move(b));
+                    out.resize(2);
+                    std::memcpy(out.data(), &id, 8);
+                    r.n = 8;
+                    break;
+                }
+                case net::op::seq_load: {
+                    const std::vector<uint8_t> * b = store_get(h.pos);
+                    if (!b) { throw error(strf_("seq_load: the back no longer holds state %lld", (long long) h.pos)); }
+                    seq_read(h.a, b->data(), b->size());
+                    break;
+                }
+                case net::op::rp_save: {
+                    auto it = rp_map.find(h.b);
+                    if (it == rp_map.end() || !rps_.count(it->second)) { throw error(strf_("rp_save: no restore point %d", h.b)); }
+                    const RpData & d = rps_[it->second];
+                    std::vector<uint8_t> b(8 + d.bytes.size());
+                    std::memcpy(b.data(), &d.pos, 8);
+                    std::memcpy(b.data() + 8, d.bytes.data(), d.bytes.size());
+                    const int64_t id = store_put(std::move(b));
+                    out.resize(2);
+                    std::memcpy(out.data(), &id, 8);
+                    r.n = 8;
+                    break;
+                }
+                case net::op::rp_load: {
+                    const std::vector<uint8_t> * b = store_get(h.pos);
+                    if (!b || b->size() < 8) { throw error(strf_("rp_load: the back no longer holds point %lld", (long long) h.pos)); }
+                    const int32_t id = next_rp_++;
+                    RpData & d = rps_[id];
+                    std::memcpy(&d.pos, b->data(), 8);
+                    d.bytes.assign(b->begin() + 8, b->end());
+                    auto it = rp_map.find(h.b);
+                    if (it != rp_map.end()) { rps_.erase(it->second); }
+                    rp_map[h.b] = id;
+                    break;
+                }
                 case net::op::run: {
                     need(h.a);
                     SeqGpu & st = *seqs_[(size_t) h.a];
@@ -24278,6 +24470,35 @@ class cuda_backend final : public backend {
     std::vector<std::pair<float, int32_t>> h_scored_;
     std::vector<int32_t> h_sel_;
     std::map<int32_t, RpData> rps_;
+    // flash-local: the back's part of the states the front set aside (seq_save / rp_save), the least recently used
+    // given up past MAYA_NC_SPLIT_STORE_MIB (default 4096): the front then reads that conversation from 0
+    std::map<int64_t, std::pair<uint64_t, std::vector<uint8_t>>> store_;
+    int64_t store_next_ = 1, store_tick_ = 0;
+    uint64_t store_bytes_ = 0;
+    int64_t store_put(std::vector<uint8_t> b) {
+        static const uint64_t cap = (uint64_t) std::max<long long>(64, [] { const char * e = std::getenv("MAYA_NC_SPLIT_STORE_MIB"); return e ? std::atoll(e) : 4096LL; }()) << 20;
+        store_bytes_ += b.size();
+        const int64_t id = store_next_++;
+        store_[id] = {(uint64_t) ++store_tick_, std::move(b)};
+        while (store_bytes_ > cap && store_.size() > 1) {
+            auto lru = store_.end();
+            for (auto q = store_.begin(); q != store_.end(); ++q) {
+                if (q->first != id && (lru == store_.end() || q->second.first < lru->second.first)) { lru = q; }
+            }
+            if (lru == store_.end()) { break; }
+            store_bytes_ -= lru->second.second.size();
+            std::fprintf(stderr, "maya-nemochonk: split back: gave up kept state %lld (%.1f MiB)\n", (long long) lru->first,
+                         (double) lru->second.second.size() / 1048576.0);
+            store_.erase(lru);
+        }
+        return id;
+    }
+    const std::vector<uint8_t> * store_get(int64_t id) {
+        auto it = store_.find(id);
+        if (it == store_.end()) { return nullptr; }
+        it->second.first = (uint64_t) ++store_tick_;
+        return &it->second.second;
+    }
     int32_t next_rp_ = 0;
     std::vector<float> rows_;
     std::string name_;

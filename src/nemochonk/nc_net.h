@@ -60,6 +60,10 @@ enum class op : uint32_t {
     window_keep,
     run,
     bye,
+    seq_save,   // flash-local: the back keeps its part of a sequence's state under a handle (reply: 8-byte handle)
+    seq_load,   // a: seq, pos: handle
+    rp_save,    // b: the front's rp id (reply: 8-byte handle)
+    rp_load,    // b: the front's new rp id, pos: handle
 };
 
 #pragma pack(push, 1)

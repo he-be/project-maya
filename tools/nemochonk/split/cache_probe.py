@@ -97,9 +97,10 @@ def ask(tag, messages, want_min, effort="none", max_tokens=200, cut_after=None, 
         m = re.search(r"prompt (\d+) tokens \((\d+) reused\)", eng[0])
         if m:
             n, reused = int(m.group(1)), int(m.group(2))
-    ok = "?" if reused is None or want_min is None else ("ok" if reused >= want_min else "NG")
     if callable(want_min):
         ok = want_min(n, reused)
+    else:
+        ok = "?" if reused is None or want_min is None else ("ok" if reused >= want_min else "NG")
     rows.append((tag, n, reused, want_min if not callable(want_min) else "fn", ok, round(wall, 1), tower, note))
     ans = "" if msg is None else (msg.get("content") or "") + (" [tool_calls]" if msg.get("tool_calls") else "")
     print(f"{tag:4} n={n} reused={reused} want>={want_min if not callable(want_min) else 'fn'} {ok}  "
