@@ -15936,7 +15936,10 @@ class cuda_backend final : public backend {
                                     // cost both GPUs enough memory to halve the prompt batch), and a device on a slow
                                     // link (the V100 on PCIe 3.0 x4) gains nothing from it.
                                     bool reg_here = false;
-                                    if (const char * rv = std::getenv("MAYA_NC_RAM_REGISTER"); rv && *rv && nh == 1) {
+                                    // (a split back reads MAYA_NC_RAM_REGISTER_BACK, so one env set on both machines works)
+                                    const bool is_back = m_.hp.split_total != 0 && !m_.hp.split_first();
+                                    if (const char * rv = std::getenv(is_back ? "MAYA_NC_RAM_REGISTER_BACK" : "MAYA_NC_RAM_REGISTER");
+                                        rv && *rv && nh == 1) {
                                         for (const char * c = rv; *c; ++c) {
                                             if (*c >= '0' && *c <= '9' && (c[1] == 0 || c[1] == ',') && (c == rv || c[-1] == ',')
                                                 && (*c - '0') == (int) l.di) { reg_here = true; }
