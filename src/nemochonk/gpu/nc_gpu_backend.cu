@@ -177,6 +177,40 @@ static inline void cpu_moe_timing_add(std::chrono::steady_clock::duration d, int
     g_cpu_moe_timing.experts += n_experts;
 }
 
+// flash-local: MAYA_NC_PREFILL_TIMING=1 sums, for MoE layers run with T > 8 (prompt chunks), per device: the wait for
+// the GPU up to the router ids (attention and the rest of the layer before the MoE), the CPU lane (RAM experts), the
+// PCIe-staged experts, and the VRAM experts; and the front's wait for the split back. Printed at exit.
+struct nc_prefill_timing {
+    bool on = false;
+    struct dev { double route_us = 0, cpu_us = 0, stage_us = 0, tail_us = 0; long long calls = 0, cpu_pairs = 0,
+                 cpu_exps = 0, stage_exps = 0, stage_pairs = 0, gpu_exps = 0, gpu_pairs = 0, toks = 0; } d[8];
+    double net_us = 0, batch_us = 0; long long net_calls = 0, batches = 0, batch_toks = 0;
+    nc_prefill_timing() {
+        const char * e = std::getenv("MAYA_NC_PREFILL_TIMING");
+        on = e && *e && std::strcmp(e, "0") != 0;
+    }
+    ~nc_prefill_timing() {
+        if (!on) { return; }
+        std::fprintf(stderr, "maya-nemochonk: prefill timing: %lld batches, %lld tokens, %.1f ms in run_tokens_batch, "
+                             "%.1f ms waiting for the split back (%lld calls)\n", batches, batch_toks, batch_us / 1000.0,
+                     net_us / 1000.0, net_calls);
+        for (int i = 0; i < 8; ++i) {
+            const dev & x = d[i];
+            if (!x.calls) { continue; }
+            std::fprintf(stderr, "maya-nemochonk: prefill timing dev %d: %lld layer calls, %lld tokens; to router ids %.1f ms; "
+                                 "CPU lane %.1f ms (%lld experts, %lld pairs, %.1f us/pair); staged %.1f ms (%lld experts, "
+                                 "%lld pairs, %.0f us/expert); VRAM %lld experts %lld pairs; after the lanes to return %.1f ms\n",
+                         i, x.calls, x.toks, x.route_us / 1000.0, x.cpu_us / 1000.0, x.cpu_exps, x.cpu_pairs,
+                         x.cpu_us / (double) std::max(1LL, x.cpu_pairs), x.stage_us / 1000.0, x.stage_exps, x.stage_pairs,
+                         x.stage_us / (double) std::max(1LL, x.stage_exps), x.gpu_exps, x.gpu_pairs, x.tail_us / 1000.0);
+        }
+    }
+};
+static nc_prefill_timing g_prefill_timing;
+static inline double nc_us_since(std::chrono::steady_clock::time_point t0) {
+    return (double) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() / 1000.0;
+}
+
 // 2^(c - 128): the MXFP4 E8M0 scale that goes with the doubled E2M1 table
 __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     const uint32_t bits = (c >= 2) ? ((uint32_t) (c - 1u) << 23) : (1u << (21u + c));
@@ -23165,6 +23199,7 @@ class cuda_backend final : public backend {
             }
 #endif
             // 1. Copy tiny routing + latent buffers D2H and record event
+            const auto pt_t0 = std::chrono::steady_clock::now();
             NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
                                  cudaMemcpyDeviceToHost, st));
             NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
@@ -23175,6 +23210,7 @@ class cuda_backend final : public backend {
             // 2. Overlap: immediately enqueue shared expert on GPU while D2H finishes and CPU prepares buckets
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
             NCCK(cudaEventSynchronize(d.ev_pack));
+            const double pt_route = g_prefill_timing.on ? nc_us_since(pt_t0) : 0.0;
 
             // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
             if (moe_g_cnt_.size() < (size_t) n_exp_) {
@@ -23606,6 +23642,8 @@ class cuda_backend final : public backend {
                 });
             }
 #endif
+            double pt_cpu = 0.0;
+            const auto pt_lanes0 = std::chrono::steady_clock::now();
             if (n_cpu_u > 0) {
                 const uint8_t * const * up_arr[nc::kMaxNumaPools];
                 const uint8_t * const * dn_arr[nc::kMaxNumaPools];
@@ -23613,7 +23651,7 @@ class cuda_backend final : public backend {
                     up_arr[X] = moe_c_up_ptrs_[X].data();
                     dn_arr[X] = moe_c_dn_ptrs_[X].data();
                 }
-                const auto tc0 = (T >= 128 && prefill_stage_ok_) ? std::chrono::steady_clock::now()
+                const auto tc0 = ((T >= 128 && prefill_stage_ok_) || g_prefill_timing.on) ? std::chrono::steady_clock::now()
                                                                  : std::chrono::steady_clock::time_point{};
                 if (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4) {
                     nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
@@ -23626,6 +23664,7 @@ class cuda_backend final : public backend {
                                          moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                          h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
                 }
+                if (g_prefill_timing.on) { pt_cpu = nc_us_since(tc0); }
                 if (T >= 128 && prefill_stage_ok_ && c_tot >= 64) {
                     const double cpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                               std::chrono::steady_clock::now() - tc0).count();
@@ -23647,6 +23686,16 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
+            if (g_prefill_timing.on) {
+                auto & x = g_prefill_timing.d[std::min(7, (int) l.di)];
+                x.calls += 1; x.toks += T; x.route_us += pt_route; x.cpu_us += pt_cpu;
+                x.cpu_exps += n_cpu_u; x.cpu_pairs += c_tot; x.stage_exps += n_stage_u; x.stage_pairs += s_tot;
+#if !defined(MAYA_USE_SYCL)
+                x.stage_us += gpu_stage_us;
+#endif
+                x.gpu_exps += n_gpu_u; x.gpu_pairs += g_tot;
+                x.tail_us += nc_us_since(pt_lanes0) - pt_cpu;  // lanes' wall beyond the CPU lane (waiting on staging)
+            }
             if (n_gpu_u > 0 || n_stage_u > 0) {
                 moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
                     w.buf_a, w.routed, (int) L_, (int) k_);
@@ -27268,6 +27317,14 @@ class cuda_backend final : public backend {
                           std::vector<top_nucleus> * nuc_out = nullptr,
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
+        struct pt_batch_guard {
+            int T; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~pt_batch_guard() {
+                if (g_prefill_timing.on && T > 8) {
+                    g_prefill_timing.batch_us += nc_us_since(t0); ++g_prefill_timing.batches; g_prefill_timing.batch_toks += T;
+                }
+            }
+        } pt_bg{T};
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
                                 nuc_out, nuc_top_k, nuc_top_p, nuc_min_p);
@@ -27601,8 +27658,10 @@ class cuda_backend final : public backend {
                     std::memcpy(net_out_, h_streams_, stream_bytes);
                 } else {
                     // front: the back runs the remaining layers; its streams come back for the head
+                    const auto pt_n0 = std::chrono::steady_clock::now();
                     net_call(net::op::run, st.id, T, save_vw ? 1 : 0, pos0, h_streams_, stream_bytes, h_streams_,
                              stream_bytes);
+                    if (g_prefill_timing.on && T > 8) { g_prefill_timing.net_us += nc_us_since(pt_n0); ++g_prefill_timing.net_calls; }
                     NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes,
                                          cudaMemcpyHostToDevice, cur_st));
                 }
