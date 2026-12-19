@@ -17936,6 +17936,7 @@ class cuda_backend final : public backend {
                         }
                         // Fixed deterministic prefill cost seed (matches 0977e596 sweet spot, frozen for session determinism)
                         est_cpu_us_per_pair_ = 280.0 / (double) std::max(1, moe_cpu_threads_);
+                        for (double & ec : est_cpu_us_dev_) { ec = est_cpu_us_per_pair_; }
                         prefill_stage_ok_ = true;
                     } else {
                         for (DevCtx & d : devs_) { d.stage_ready = false; }
@@ -20250,6 +20251,8 @@ class cuda_backend final : public backend {
     std::vector<uint8_t> moe_is_staged_;
     bool   prefill_stage_ok_ = false;
     double est_cpu_us_per_pair_ = 0.0;
+    double est_cpu_us_dev_[8] = {};     // flash-local: per device too - what the CPU lane is left with differs by
+                                        // device (light experts cost more per pair), one shared value mis-split both
     double est_gpu_us_per_exp_ = 0.0;   // (unused since flash-local: est_gpu_us_dev_)
     double est_gpu_us_dev_[8] = {};     // flash-local: one staged expert's time per device (the V100 on PCIe 3.0 x4
                                         // and the 3090 on 4.0 x16 differ ~2x; one shared value mis-split both)
@@ -23304,7 +23307,7 @@ class cuda_backend final : public backend {
                 int64_t total_ram_pairs = 0;
                 for (int32_t e : moe_ram_eids_) { total_ram_pairs += moe_c_cnt_[(size_t) e]; }
                 const double gpu_u = std::max(50.0, est_gpu_us_dev_[std::min(7, (int) l.di)]);
-                const double cpu_p = std::max(0.5, est_cpu_us_per_pair_);
+                const double cpu_p = std::max(0.5, est_cpu_us_dev_[std::min(7, (int) l.di)]);
                 int best_k = 0;
                 double best_t = (double) total_ram_pairs * cpu_p;
                 int64_t staged_p = 0;
@@ -23715,7 +23718,8 @@ class cuda_backend final : public backend {
                     const double cpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                               std::chrono::steady_clock::now() - tc0).count();
                     const double obs = cpu_us / (double) c_tot;
-                    est_cpu_us_per_pair_ = (est_cpu_us_per_pair_ > 0.0) ? (0.7 * est_cpu_us_per_pair_ + 0.3 * obs) : obs;
+                    double & ec = est_cpu_us_dev_[std::min(7, (int) l.di)];
+                    ec = (ec > 0.0) ? (0.7 * ec + 0.3 * obs) : obs;
                 }
             }
 #if !defined(MAYA_USE_SYCL)
