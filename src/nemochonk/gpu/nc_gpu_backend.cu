@@ -20327,6 +20327,8 @@ class cuda_backend final : public backend {
     std::vector<nc::thread_pool *> moe_cpu_pool_ptrs_;
     int moe_numa_n_ = 1, moe_cpu_threads_ = 0;
     nc::CpuMoeScratch moe_cpu_scratch_;
+    std::unique_ptr<nc::thread_pool> moe_cpu_pool_pp_;  // flash-local: MAYA_NC_PREFILL_THREADS
+    nc::thread_pool * moe_cpu_pool_pp_ptr_ = nullptr;
     nc::CpuIqMoeScratch moe_iq_cpu_scratch_;
     std::vector<int32_t> moe_g_cnt_, moe_c_cnt_, moe_g_pos_, moe_c_pos_, moe_c_off_, moe_c_toks_;
     std::vector<float>   moe_c_wts_;
@@ -23801,13 +23803,25 @@ class cuda_backend final : public backend {
                 }
                 const auto tc0 = ((T >= 128 && prefill_stage_ok_) || g_prefill_timing.on) ? std::chrono::steady_clock::now()
                                                                  : std::chrono::steady_clock::time_point{};
+                // flash-local: MAYA_NC_PREFILL_THREADS=N runs the prompt's CPU lane on its own pool of N unpinned
+                // threads (SMT siblings too); decode keeps the --cpu-threads pool (8 is best there, 16 slows it)
+                nc::thread_pool * const * pp_pools = moe_cpu_pool_ptrs_.data();
+                if (nh == 1) {
+                    static const int pp_nt = [] { const char * e = std::getenv("MAYA_NC_PREFILL_THREADS");
+                                                  return e ? std::atoi(e) : 0; }();
+                    if (pp_nt > 0 && !moe_cpu_pool_pp_) {
+                        moe_cpu_pool_pp_.reset(new nc::thread_pool(pp_nt, {}, 200, /*caller_helps=*/true));
+                        moe_cpu_pool_pp_ptr_ = moe_cpu_pool_pp_.get();
+                    }
+                    if (moe_cpu_pool_pp_) { pp_pools = &moe_cpu_pool_pp_ptr_; }
+                }
                 if (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4) {
-                    nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
+                    nc::mxfp4_moe_cpu_batch(pp_pools, nh, moe_cpu_scratch_,
                                             n_cpu_u, up_arr, dn_arr,
                                             moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                             h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
                 } else {
-                    nc::iq_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_iq_cpu_scratch_,
+                    nc::iq_moe_cpu_batch(pp_pools, nh, moe_iq_cpu_scratch_,
                                          l.ffn_up_exps.type, l.ffn_down_exps.type, n_cpu_u, up_arr, dn_arr,
                                          moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                          h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
