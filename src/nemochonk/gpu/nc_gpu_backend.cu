@@ -23362,9 +23362,14 @@ class cuda_backend final : public backend {
             }
             std::memset(moe_g_cnt_.data(), 0, (size_t) n_exp_ * sizeof(int32_t));
             std::memset(moe_c_cnt_.data(), 0, (size_t) n_exp_ * sizeof(int32_t));
+            // flash-local: count the prompt chunks' choices too (the expert profile only saw decode and SSD staging,
+            // so a profile could not be built by teacher forcing on the split, which has no SSD layers)
+            const size_t pc_base = (!l.has_ssd && ((size_t) l.layer_idx + 1u) * (size_t) n_exp_ <= exp_counts_.size())
+                                       ? (size_t) l.layer_idx * (size_t) n_exp_ : (size_t) -1;
             for (int p = 0; p < n_pairs; ++p) {
                 const int32_t eid = h_moe_ids_[p];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
+                if (pc_base != (size_t) -1) { ++exp_counts_[pc_base + (size_t) eid]; }
                 if (l.exp_tier[(size_t) eid] == 1) { ++moe_c_cnt_[(size_t) eid]; }
                 else                               { ++moe_g_cnt_[(size_t) eid]; }
             }
