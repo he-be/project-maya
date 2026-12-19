@@ -18,6 +18,7 @@ Anthropic-compatible API · several requests at once</p>
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/nemochonk.svg" alt="Mistral 5 Nano Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen4.svg" alt="Qwen4-35B-A3B Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 </p>
@@ -45,9 +46,11 @@ them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to th
 - **Everything in the box:** a chat and a live monitor in the browser, pictures on the models that read them, thinking
   levels, a Models page that downloads, loads and deletes models, a Turbo button, a one-command setup.
 
-The Qwen4 engine (`src/qwen4moe/`) ships under its own licence, the Project Maya Attribution License 1.0:
-*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — [LICENSES.md](LICENSES.md)
-lists the paths.
+The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md)).
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+*Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
 ## Quick start
 
@@ -92,9 +95,9 @@ recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh
 | **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B, ~17 B active · up to 1M context · reads pictures · NVIDIA, AMD on Linux</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | PCs with about 150 GB of RAM + VRAM: one or more cards from 12 GB (up to 8 on Linux), the experts that don't fit stay in RAM; or a Ryzen AI Max with 192 GB; its own MTP drafter |
 | | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | PCs with about 130 GB of RAM + VRAM (the setup picks it where the 150 GB file does not fit); the same drafter and pictures |
 | **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 512 experts a layer, 8 a token · up to 262,144 context · reads pictures · NVIDIA (Linux and Windows), AMD on Linux</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | PCs whose VRAM + RAM hold the file (the setup picks the largest that fits; what VRAM doesn't hold is computed on the CPU); thinking on or off, tool calls, MTP drafting with the model's own block |
-| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B, 7 B active · up to 1M context · reads pictures · NVIDIA, AMD, Intel Arc (Windows & Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (lossless) | 60.0 GB (+ 3.3 GB vision) | two or three 32 GB GPUs (TP=2/3), a 96-192 GB Strix/Gorgon Halo, Halo + discrete Radeon, a 24 GB Radeon + RAM, or Intel Arc (12 GB + RAM/SSD); built-in MTP drafter and on-demand pictures |
-| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB vision) | for PCs where Maya-L does not fit (~56-64 GB RAM + VRAM, two 24-32 GB GPUs, or a 64-96 GB APU; Maya-L stays the default where it fits; KL 0.0197 vs Maya-L); same built-in MTP drafter and pictures |
-| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB vision) | single-file compact quant for PCs where Maya-L and Maya-M do not fit (~48-56 GB RAM + VRAM; Maya-L stays the default where it fits; KL 0.0444 vs Maya-L); same built-in MTP drafter, pictures, and opt-in refusal ablation |
+| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B, 7 B active · up to 1M context · reads pictures · NVIDIA, AMD, Intel Arc (Windows & Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (lossless) | 60.0 GB (+ 3.3 GB vision) | original weights; two or three 32 GB GPUs (TP=2/3), a 96-192 GB Strix/Gorgon Halo, Halo + discrete Radeon, a 24 GB Radeon + RAM, or Intel Arc (12 GB + RAM/SSD); built-in MTP drafter, on-demand pictures and opt-in refusal ablation |
+| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB vision) | PCs with ~56-64 GB RAM + VRAM, two 24-32 GB GPUs, or a 64-96 GB APU (Maya-L stays the default where it fits; KL 0.0197 vs Maya-L); same built-in MTP drafter, pictures and opt-in refusal ablation |
+| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB vision) | single-file quant for PCs with ~48-56 GB RAM + VRAM (Maya-L stays the default where it fits; KL 0.0444 vs Maya-L); same built-in MTP drafter, pictures and opt-in refusal ablation |
 
 **Which model fits your PC?** See [docs/MEMORY.md](docs/MEMORY.md) for each model's recommended memory (VRAM + RAM together).
 
@@ -123,6 +126,9 @@ Maya's quants are made from each model's released weights and measured against t
 - **Hy4-Flash · Maya quants** pick it 88.5% (Maya-XS) to 96.6% (Maya-L) of the time, with a KL divergence of 0.16
   down to 0.012 - charts against Tencent's own GGUFs on the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 - **Ling-3.2-air · Maya quants** pick it 88.1% (Maya-S), 91.1% (Maya-M) and 93.8% (Maya-L) of the time.
+- **Mistral 5 Nano · Maya quants:** Maya-L keeps the original released weights; closeness to Maya-L on held-out text
+  (KL divergence, lower is closer) is 0.0197 for Maya-M and 0.0444 for Maya-S - details on the
+  [model card](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
 
 More on each model's card on [Hugging Face](https://huggingface.co/peasantsmith).
 
@@ -354,6 +360,38 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 
 </details>
 
+<details><summary><b>Mistral 5 Nano speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **149.3 tokens/s** (106.7 plain) | 1,390 tokens/s (1,521 at 2K) | v1.2.28 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **148.0 tokens/s** (109.4 plain) | 1,397 tokens/s (1,505 at 2K) | v1.2.28 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **114.9 tokens/s** (79.3 plain) | 3,025 tokens/s (3,592 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **106.9 tokens/s** (78.3 plain) | 2,976 tokens/s (3,511 at 2K) | v1.2.28 | maintainer |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, TP=2), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 64K context | **105.2 tokens/s** | 661 tokens/s (608 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | **96.7 tokens/s** (57.5 plain) | 2,133 tokens/s (2,266 at 2K) | v1.2.28 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **93.8 tokens/s** (71.2 plain) | 1,308 tokens/s (1,484 at 2K) | v1.2.28 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **91.2 tokens/s** (64.7 plain) | 1,398 tokens/s (1,521 at 2K) | v1.2.24 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **91.1 tokens/s** (69.6 plain) | 1,318 tokens/s (1,497 at 2K) | v1.2.28 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **89.4 tokens/s** (57.5 plain) | 2,186 tokens/s (2,389 at 2K) | v1.2.28 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, layer split), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 256K context | 71.1 tokens/s | 1,220 tokens/s (1,529 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 66.8 tokens/s (52.0 plain) | 1,037 tokens/s (1,180 at 2K) | v1.2.28 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 57.4 tokens/s (46.3 plain) | 784 tokens/s (825 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-M, MTP | 46.2 tokens/s (30.7 plain) | 1,288 tokens/s (1,383 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-S, MTP | 45.7 tokens/s (30.6 plain) | 1,259 tokens/s (1,344 at 2K) | v1.2.28 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L | 41.4 tokens/s (plain) | 898 tokens/s (978 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, MTP | 31.6 tokens/s (28.6 plain) | 309 tokens/s (310 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory, ext4) | Maya-L, MTP | 31.3 tokens/s (28.1 plain) | 392 tokens/s (2K) | v1.2.27 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-L, MTP | 30.9 tokens/s (22.4 plain) | 1,400 tokens/s (1,449 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory) | Maya-M, MTP | 27.3 tokens/s (22.9 plain) | 311 tokens/s (365 at 2K) | v1.2.28 | maintainer |
+
+Built-in MTP drafting is on by default; plain numbers are with drafting off. On single-GPU setups (RX 7900 XTX, 1x V100, Intel Arc), experts beyond VRAM run from RAM.
+
+</details>
+
 A token is about ¾ of a word. The speed holds as a conversation grows, and the first answers after a start are the
 slowest while the caches fill with what you use.
 
@@ -431,7 +469,7 @@ starts it again right away.
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini and Qwen4-35B-A3B, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B and Mistral 5 Nano also split across several Arc cards) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
@@ -524,6 +562,9 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
   [peasantsmith's](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF) and keep its license.
   [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) by inclusionAI (MIT); Maya's quants and the vision
   file are made from inclusionAI's released weights and keep its license.
+  [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  by Mistral AI (Mistral 5 Ecosystem Open-Weight License); Maya's quants and the vision file are made from Mistral AI's
+  released weights and keep its license.
   [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) by DeepSeek (MIT); Maya's
   quant, its n-gram tables, the drafter and the vision tower are made from DeepSeek's released weights and keep its
   license; the other 1214 GGUF options are [unsloth's](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF).
@@ -543,8 +584,4 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
 - Maya is open source under the [MIT License](LICENSE); the notices in [LICENSE](LICENSE) and `third_party/` stay
   with every copy.
 
-**The one exception** is the Qwen4 engine — `src/qwen4moe/`, its tests, tools and documents, `tools/qwen4moe_*.py`,
-`tools/test_qwen4moe_*.py` and `cmake/qwen4moe.cmake` — which is under the **Project Maya Attribution License 1.0**
-(SPDX identifier `LicenseRef-Maya-Attribution-1.0`): *Qwen4 engine by Peasant Smith / Project Maya -
-https://github.com/mw00/project-maya*. It is not MIT, and a program built on it must display that notice.
-[LICENSES.md](LICENSES.md) lists every path and its licence.
+**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). Programs using these engines must display the applicable attribution notice. See [LICENSES.md](LICENSES.md).

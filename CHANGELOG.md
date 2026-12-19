@@ -4,6 +4,82 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.30 - 2026-12-19
+
+A major multi-engine release covering **Mistral 5 Nano** (full 1M-token context with dynamic KV cache and KV streaming, NVIDIA V100 and multi-GPU speedups, Intel Arc multi-card support, P2P startup verification, and ROCm 7.2 / concurrency fixes), **Qwen4-35B-A3B** (faster FITQ prompt processing, live Monitor VRAM map and speculation telemetry, and HIP/Volta fixes), **Inkling 2** (EXL3 pack support on NVIDIA, drafter shortlist, opt-in split tensor parallel, and Intel Arc fix), and **Hy4-Flash** (copy drafting with wide verify windows, drafter retention on long dense spans, and Intel Arc fix).
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Full 1M-token context with dynamic KV cache (`--kv auto`, new default):** starts in full 16-bit (`f16`) precision up to 512K tokens and automatically converts the K/V cache in-place to `q8` past 524,288 tokens while keeping sparse indexer keys in `f16`. At 1M context, this saves over `3–4 GiB` of KV memory per GPU (`29.1 GiB` peak GPU0 VRAM on 3× V100 TP=3, `11.7 GiB` GTT on AMD Gorgon Halo) while keeping 5/5 verbatim needle recall and exact MTP drafting across the full 1M context (`--kv f16` and `--kv q8` remain available).
+- **KV cache streaming (`--kv-streaming auto` / `--kv-resident N`):** keeps a recent-positions ring in VRAM and the full history in pinned host RAM (reported as `kv_ram` in Monitor) so single-GPU setups keep more resident experts at 256K–1M contexts.
+- **Major prompt and decode speedups across NVIDIA, AMD, and Intel:**
+  - **NVIDIA Tesla V100 (`32K` `--bench --compare` vs `v1.2.29`, MTP on):** `3× V100 TP=3` Maya-L decode **`131.3 tok/s` (`+32.6%`)**, 2K prompt **`3,095 tok/s` (`+142.7%`)**, 8K prompt **`3,550 tok/s` (`+176.8%`)**; `2× V100 TP=2` Maya-L 2K prompt **`2,580 tok/s` (`+32.4%`)**, 8K prompt **`2,885 tok/s` (`+60.0%`)**, bit-exact; `1× V100` Maya-L decode **`49.6 tok/s` (`+13.7%`)**; `1× V100` Maya-S (`--reserve-gb 1.5`) decode **`78.8 tok/s` (`+14.5%`)**, 2K prompt **`1,554 tok/s` (`+31.1%`)**, 8K prompt **`1,808 tok/s` (`+67.5%`)**. On 2× V100 long context (`--kv q8`), cumulative prompt processing is `2.3×–3.9×` faster across 20K–250K tokens.
+  - **AMD Radeon (`32K` `--bench --compare` vs `v1.2.29`, MTP on):** Mixed Halo + RX 7900 XTX Maya-L decode **`85.0 tok/s` (`+6.1%`)**; RX 7900 XTX Maya-M decode **`95.5 tok/s` (`+7.6%`)**, 2K **`1,728 tok/s` (`+6.3%`)**, 8K **`1,680 tok/s` (`+8.6%`)**; RX 7900 XTX Maya-S decode **`107.1 tok/s` (`+8.4%`)**, 2K **`2,061 tok/s` (`+15.1%`)**, 8K **`1,862 tok/s` (`+11.8%`)**; Gorgon Halo UMA Maya-L remains bit-exact.
+  - **Intel Arc:** multi-card Linux setup and runtime support (`#1841`, `#1842`), plus native Intel SYCL and CPU IQ improvements.
+- **Startup P2P verification and safe fallback (`#1852`):** checks peer-to-peer memory transfers and SM peer access at startup with timeout/poison protection and falls back automatically to host all-reduce when advertised P2P is unusable (for example on inactive-NVLink SXM2 or ACS/IOMMU systems), producing bit-exact outputs.
+- **Correctness, repeatability, and build fixes:**
+  - Fixed a synchronization race in grouped MoE dispatch (`#1858`) and a shared-memory race in sparse indexer top-k selection, plus calibrated prefill staging so repeated uncached 12K prompts are bit-exact.
+  - Fixed ROCm 7.2 / clang 21 HIP build failures from `__shared__ alignas(...)` attribute ordering (`#1864`) and added a static compatibility guard.
+  - Aligned Mistral 5 Nano engine attribution and Monitor licence display with the Qwen4 engine terms.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster NVIDIA FITQ prompt processing (`#1718`):** accelerates CUDA FITQ prefill and shared-expert/GDN pipelines, with matching AMD HIP FITQ fixes so native kernel suites pass across CUDA (`17/17`), HIP (`11/11` on both Halo and XTX), and Intel SYCL (`10/10`).
+- **Monitor telemetry and runtime improvements (`#1581`, `#1596`):** live GPU VRAM map, expert tier metrics, and speculation counters in Monitor (verified on NVIDIA, AMD, and Intel Arc), safer capture-event recycling, and opt-in CPU pool spin-wait (`MAYA_Q4_POOL_SPIN_US`, default off) and adaptive MTP draft length (`spec_adapt`, default off).
+- **Intel multi-Arc setup support (`#1841`):** setup now supports running Qwen4 across multiple Intel Arc cards on Linux.
+
+### Inkling 2 (`maya-ik2`)
+- **NVIDIA EXL3 packs and drafter vocabulary shortlist (`#1537`):** adds EXL3 pack support for Inkling 2 Mini on NVIDIA GPUs and narrows drafter vocabulary overhead.
+- **Multi-GPU split tensor parallel (`#1415`):** adds opt-in `IK2_SPLIT_TP=1` multi-GPU split mode (keeping default split unchanged) and reduces host RAM duplication (`IK2_SPLIT_PIN=0`), with empty-tier startup fixed.
+- **Intel Arc SYCL fix:** resolved pre-existing compiler/runtime crashes in `ik2_kernels_test` on Intel Arc B580.
+
+### Hy4-Flash (`maya-hy4`)
+- **Copy drafting and wide verify windows (`#1280`):** drafts repeated spans from prompt/context history alongside MTP/DFly2 with verify windows up to 16 tokens, delivering `+50%–+67%` faster decode on repetitive and code-editing workloads (up to `126.5 tok/s` on Mixed Halo+XTX) with 23/23 bit-exact greedy parity.
+- **Drafter retention on long dense spans (`#1105`):** keeps the drafter loaded beside the dense prompt span instead of dropping it early.
+- **Intel Arc SYCL reduction fix:** fixed a subgroup reduction ordering mismatch on Intel Arc B580 (`hy4_experts_test` 45/45 shapes bit-exact, DeepSeek-V4.1-Flash SYCL verified bit-exact).
+
+### Contributors
+Thank you to **needmorevram** (`#1854`, `#1853`, `#1718`, `#1596`, `#1581`, `#1537`, `#1415`, `#1280`, `#1105`), **Victor C.** (`#1841`, `#1842`), **Orly Andico** (`#1858`), and **ppkrol** (reporting `#1864`) for the contributions, testing, and reports in this release!
+
+## v1.2.29 - 2026-12-18
+
+Interactive setup now lets you choose between **Mistral 5 Nano · Maya-L, Maya-M, and Maya-S** (and `--import-model` recognizes all three sizes), and the **Monitor** page now shows live VRAM hit rate, expert tier residency, and the per-GPU VRAM map for Mistral 5 Nano in single-GPU, mixed-GPU, pipeline, and tensor-parallel setups. Model outputs remain bit-exact against v1.2.28 across every backend, and all other models and engines are unchanged.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Setup & Monitor
+- **Interactive size picker and `--import-model` support:** running setup with `--model nemochonk` now offers **Maya-L** (`MXFP4`, lossless), **Maya-M** (`IQ3_S`, KL `0.0197`), and **Maya-S** (`IQ2_M`, KL `0.0444`), recommending the largest size that fits your PC's combined VRAM and RAM while keeping Maya-L as the default wherever it fits. Passing `--model nemochonk-maya-l` / `nemochonk-maya-m` / `nemochonk-maya-s` (or `--nemochonk-quant`) skips the prompt and selects that size directly; `--model-dir` infers the size from local GGUF filenames, and `--import-model` recognizes all three sizes and the vision file (#1849, thanks needmorevram).
+- **Live Monitor expert tiers and per-GPU VRAM map:** the Mistral 5 Nano engine now reports live expert tier metrics (`vram_hit`, RAM/disk fetches, promotions, resident expert counts and GiB) in `STAT` lines and emits per-GPU VRAM breakdown lines at startup so the Monitor's "What fills the GPU" map fills cleanly across single-GPU, mixed-GPU (discrete lead + unified-memory helper), pipeline-parallel, and tensor-parallel setups (#1848, thanks needmorevram).
+
+## v1.2.28 - 2026-12-18
+
+Major speed-ups for **Mistral 5 Nano · Maya-M (`IQ3_S`, KL `0.0197`)** and **Maya-S (`IQ2_M`, KL `0.0444`)** across AMD, NVIDIA, and Intel Arc (bringing both up to or past Maya-L on most setups while keeping Maya-L bit-exact), full 16-bit (`f16`) KV cache by default at every context length, and live MTP drafting acceptance in the Monitor. All other models and engines are unchanged from v1.2.27.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M and Maya-S speed-ups
+- **Faster CPU and GPU IQ kernels across AMD, NVIDIA, and Intel Arc:** upgraded CPU IQ expert matvecs (`block_q8_K`, AVX-VNNI, AVX-512 VBMI+VNNI), grouped WMMA prefill and LDS decode kernels on AMD (HIP) and NVIDIA (CUDA), and native Xe2 XMX prefill + SG=16 decode kernels on Intel Arc (SYCL). Lossless Maya-L (`MXFP4`) outputs remain bit-exact against v1.2.27 on every platform.
+- **Measured `v1.2.28` performance vs Maya-L (MTP on by default; plain in parentheses):**
+  - **AMD Gorgon Halo + RX 7900 XTX mixed:** **Maya-M** `114.9 tok/s` (`79.3` plain), `3,592` 2K / `3,025` 8K prompt (`+14%` MTP decode over Maya-L); **Maya-S** `106.9 tok/s` (`78.3` plain), `3,511` 2K / `2,976` 8K prompt (`+6%` MTP decode over Maya-L).
+  - **AMD RX 7900 XTX alone:** **Maya-M** `96.7 tok/s` (`57.5` plain), `2,266` 2K / `2,133` 8K prompt (`+15%` MTP decode and `+19%` 2K prompt over Maya-L); **Maya-S** `89.4 tok/s` (`57.5` plain), `2,389` 2K / `2,186` 8K prompt (`+6%` MTP decode and `+26%` 2K prompt over Maya-L).
+  - **AMD Gorgon Halo (UMA):** **Maya-M** `46.2 tok/s` (`30.7` plain), `1,383` 2K / `1,288` 8K prompt (`+50%` MTP decode over Maya-L); **Maya-S** `45.7 tok/s` (`30.6` plain), `1,344` 2K / `1,259` 8K prompt (`+48%` MTP decode over Maya-L).
+  - **NVIDIA 3× Tesla V100 (`TP=3`):** **Maya-M** `149.3 tok/s` (`106.7` plain), `1,521` 2K / `1,390` 8K prompt (`+6%` MTP decode and `+14%` 2K prompt over Maya-L); **Maya-S** `148.0 tok/s` (`109.4` plain), `1,505` 2K / `1,397` 8K prompt (`+5%` MTP decode and `+13%` 2K prompt over Maya-L).
+  - **NVIDIA 2× Tesla V100 (`PP=2`):** **Maya-S** `93.8 tok/s` (`71.2` plain), `1,484` 2K / `1,308` 8K prompt; **Maya-M** `91.1 tok/s` (`69.6` plain), `1,497` 2K / `1,318` 8K prompt.
+  - **NVIDIA 1× Tesla V100 offload:** **Maya-S** `66.8 tok/s` (`52.0` plain), `1,180` 2K / `1,037` 8K prompt (`+26%` plain decode and `+21%` 2K prompt over Maya-L); **Maya-M** `57.4 tok/s` (`46.3` plain), `825` 2K / `784` 8K prompt (`+12%` plain decode over Maya-L).
+  - **Intel Arc B580 (12 GB + 64 GB RAM, WSL2 56 GiB):** **Maya-M** `27.3 tok/s` (`22.9` plain, up to `33.7 tok/s` sustained on long answers), `365` 2K / `311` 8K prompt. **Windows 11:** **Maya-M** `23.2 tok/s` MTP (`283` 8K prompt).
+
+### KV cache default & Monitor
+- **Full 16-bit (`f16`) KV cache at every context length:** Mistral 5 Nano now keeps its KV cache at full 16-bit precision at every context length (`q8` stays available with `--kv q8`). `f16` KV takes `2.81 GiB` at 256K and `11.25 GiB` at 1M; re-running setup on a previous `q8` config switches it back to `f16` with a short notice.
+- **Live drafting acceptance in the Monitor:** Monitor now shows live drafting acceptance percentage during Mistral 5 Nano MTP answers (#1843, thanks josejavierlizano-wq).
+
+## v1.2.27 - 2026-12-18
+
+Enabled Intel Level Zero immediate command lists by default when starting Intel Arc (SYCL) engines on Linux and WSL2, and restored the Intel Arc (SYCL) build on Windows. Windows, NVIDIA (CUDA), AMD (HIP), and CPU runtime launches are unchanged.
+
+### Intel Arc (Linux / WSL2) launcher update
+- **Immediate command lists enabled out of the box on Linux / WSL2:** `maya.py` and `serve/server.py` now set `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` and `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` automatically on Linux / WSL2 SYCL spawns unless already set in your shell environment or config.
+- **Measured with the default launcher on Mistral 5 Nano · Maya-L (`60.0 GB`, Arc B580 12 GB + 64 GB host RAM, 56 GiB WSL2 memory, model on Linux ext4):** `28.1 tok/s` plain / `31.3 tok/s` with MTP and `392 tok/s` 2K prompt (requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig`, e.g. `memory=56GB`, and storing the model on the Linux ext4 disk `~/maya-models`).
+
+### Fixes
+- **Fixed:** Intel Arc on Windows builds again (v1.2.26).
+
 ## v1.2.26 - 2026-12-18
 
 Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S** (`IQ2_M`, `38.6 GB` single GGUF file with built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-s`), opt-in refusal ablation for Mistral 5 Nano (Maya-L, Maya-M, and Maya-S), major Linux / WSL2 Intel Arc speed-ups on Maya-L, and a fix for 3-GPU tensor-parallel startup on Maya-M. Maya-L stays the default where it fits; all other models are unchanged from v1.2.25.
@@ -33,12 +109,11 @@ Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M** (`IQ3_S` r
 
 ### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M
 - **Smaller quant, very close to Maya-L:** `45.9 GB` (`42.8 GiB`) across 2 GGUF shards (`IQ3_S` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L. Held-out KL divergence against Maya-L: **`0.0197`** (80 held-out sequences, 121K own tokens across 15 categories).
-- **Which PCs it suits:** for PCs where Maya-L does not fit — about `46 GB` of weights instead of `60 GB` (`56–64 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default: it reads prompts faster on every PC we measured, and on Intel Arc and a single discrete Radeon it also answers faster. Maya-M answers faster on Gorgon Halo (`+37%` plain, `+44%` with MTP) and the same on Halo + XTX.
-- **Prompt reading note:** prompt reading with `IQ3_S` experts is slower than Maya-L's for now (2K prompt: Halo + XTX `1,311` vs `3,672 tok/s`; Halo `624` vs `1,449 tok/s`); faster IQ prompt kernels are being worked on.
+- **Which PCs it suits:** for PCs where Maya-L does not fit — about `46 GB` of weights instead of `60 GB` (`56–64 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. Maya-M answers faster on Gorgon Halo (`+37%` plain, `+44%` with MTP) and the same on Halo + XTX.
 - **Measured performance on Maya-M (`maya-nemochonk`):**
   - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.3 tok/s` plain / `100.2 tok/s` with MTP (`1,311 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.6 tok/s` plain / `44.6 tok/s` with MTP (`+37%` / `+44%` over Maya-L; `624 tok/s` 2K prompt); **RX 7900 XTX alone** `54.1 tok/s` plain / `71.0 tok/s` with MTP (`1,430 tok/s` cold / `1,211 tok/s` warm 2K prompt).
-  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on a single 24 GB NVIDIA L4 `sm_89` with RAM offload):** `10.8 tok/s` plain (`11.3` steady, `15.3` peak) / `11.0 tok/s` with MTP (`11.8` steady, `14.4` peak; `789 tok/s` 2K prompt).
-  - **Intel Arc (SYCL, tested on Windows 11, Arc B580 12 GB + 64 GB RAM):** `12.2 tok/s` plain / `14.3 tok/s` with MTP (`248 tok/s` 2K prompt); slower than Maya-L on the same PC (`33.1 tok/s`) — use Maya-L there if it fits. Linux / WSL2 Maya-M rows come in the next release.
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`):** tested on NVIDIA L4 (`sm_89`).
+  - **Intel Arc (SYCL):** tested on Windows 11 (Arc B580).
 - **Install:** `./setup.sh --model nemochonk-maya-m` (Windows: `START-MAYA.bat --model nemochonk-maya-m`), or install from the **Models** page in the browser.
 
 ### Fixes
