@@ -1,5 +1,5 @@
 {
- "_": "NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52, -MaxContext = this --max-context) on port 5152. MTP drafter on the front. 12/20 prompt speed: --reserve-gb 2 (prompt batch 2048), MAYA_NC_RAM_REGISTER=1 (the 3090 layers RAM experts page-locked, DMA staging), MAYA_NC_SPLIT_PIPE=1 (front and back at once); the back with MAYA_NC_RAM_REGISTER_BACK=0 (back.ps1 default). 12/20 cut 34 -> 30: with the MTP block the front had 1636 experts on SSD, and any SSD expert caps the prompt batch at 64 (44 tok/s in pi); the PC takes 3 more MoE layers (-RamGb 84).",
+ "_": "NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52, -MaxContext = this --max-context) on port 5152. MTP drafter on the front. 12/20 prompt speed: --reserve-gb 2 (prompt batch 2048), MAYA_NC_RAM_REGISTER=1 (the 3090 layers RAM experts page-locked, DMA staging), MAYA_NC_SPLIT_PIPE=1 (front and back at once); the back with MAYA_NC_RAM_REGISTER_BACK=0 (back.ps1 default). 12/20 cut 34 -> 30: with the MTP block the front had 1636 experts on SSD, and any SSD expert caps the prompt batch at 64 (44 tok/s in pi); the PC takes 3 more MoE layers (-RamGb 84). 12/19 v1.2.30 merge (flash-merge-1230): pictures (--mmproj from the official checkpoint, make_mmproj.py; tower on the V100 on demand), kept conversations (MAYA_NC_STATE_IO=1 + MAYA_Q4_SLOT_KEEP=1, CAP 2, 3 GiB; the back keeps its part in the PC RAM, MAYA_NC_SPLIT_STORE_MIB default 4096).",
  "exe": "/root/maya/build-split/maya-nemochonk",
  "backend": "cuda",
  "gpu": [
@@ -24,7 +24,9 @@
   "--drafting",
   "mtp",
   "--reserve-gb",
-  "2"
+  "2",
+  "--mmproj",
+  "/root/models/nemochonk-flash-common/mmproj-flash-official-bf16.gguf"
  ],
  "cwd": "/root/maya",
  "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
@@ -42,7 +44,11 @@
   "MAYA_NC_LAYER_RANGE": "0:30",
   "MAYA_NC_SPLIT_LISTEN": "5152",
   "MAYA_NC_RAM_REGISTER": "1",
-  "MAYA_NC_SPLIT_PIPE": "1"
+  "MAYA_NC_SPLIT_PIPE": "1",
+  "MAYA_NC_STATE_IO": "1",
+  "MAYA_Q4_SLOT_KEEP": "1",
+  "MAYA_Q4_SLOT_CAP": "2",
+  "MAYA_Q4_SLOT_MIB": "3072"
  },
  "log": "/root/maya/nemochonk-flash-mx-split-mtp.log"
 }
