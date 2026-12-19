@@ -14,11 +14,12 @@ while [ $# -ge 4 ]; do
   BACK=$!
   ssh llm-server "cd /root/maya; until grep -q -e '^ready:' -e 'rror' /tmp/srv.out; do sleep 1; done
     grep -a -E 'experts:|load' sab.log | head -4 | cut -c1-200
+    if [ -n \"${RUN:-}\" ]; then ${RUN:-} > kl/sab-$NAME.out 2>&1; else
     python3 /root/maya-merge/tools/nemochonk/split/pp_serve.py http://127.0.0.1:8097/v1 /root/maya/PPTEXT.txt > kl/sab-$NAME.out 2>&1
-    python3 kl/ncq_mx.py >> kl/sab-$NAME.out 2>&1
-    cat kl/sab-$NAME.out | grep -a -E '^chars|^===' | cut -c1-150
+    python3 kl/ncq_mx.py >> kl/sab-$NAME.out 2>&1; fi
+    cat kl/sab-$NAME.out | grep -a -E '^chars|^===|^[A-H][0-9]|^[|]' | cut -c1-200
     grep -a 'nemochonk serve:' sab.log | sed 's/.*serve: //' | cut -c1-150
-    cp sab.log kl/sab-$NAME.log
+    cp -f sab.log kl/sab-$NAME.log
     p=\$(pgrep -f '^.venv/bin/python serve/server.py' | head -1); [ -n \"\$p\" ] && kill \$p
     while pgrep maya-nemochonk > /dev/null; do sleep 1; done; tmux kill-session -t ncserve 2>/dev/null; true" </dev/null
   wait $BACK
