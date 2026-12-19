@@ -17,5 +17,5 @@ case $MODE in
   fake)   export MAYA_NC_SPLIT_FAKE_BACK=$ARG ;;
   *) echo "mode: listen | record <rec> | fake <rec>"; exit 2 ;;
 esac
-exec /root/maya/build-split/maya-nemochonk --backend cuda --model "$MODEL" --max-context 4096 --kv f16 --gpus 0,1 \
+exec ${MAYA_EXE:-/root/maya/build-split/maya-nemochonk} --backend cuda --model "$MODEL" --max-context 4096 --kv f16 --gpus 0,1 \
     --tokens "$IDS" -n "$N" --dump-logits "$OUT.bin" > "$OUT.log" 2>&1

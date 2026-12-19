@@ -15,6 +15,7 @@ param(
     [int]$Loops = 1,
     [long]$KeepWarm = 0,
     [string]$Log = "C:\LLM\maya-flash\split-back.log",
+    [string]$Exe = "C:\LLM\maya-flash\build-win\maya-nemochonk.exe",
     [switch]$Trace
 )
 $env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
@@ -32,7 +33,7 @@ if ($KeepWarm -gt 0) { $env:MAYA_NC_GPU_KEEPWARM = "$KeepWarm" }
 # set MAYA_NC_RAM_REGISTER_BACK="" to turn it off
 if ($null -eq $env:MAYA_NC_RAM_REGISTER_BACK) { $env:MAYA_NC_RAM_REGISTER_BACK = "0" }
 if ($Trace) { $env:MAYA_NC_SPLIT_TRACE = "1" } else { Remove-Item Env:MAYA_NC_SPLIT_TRACE -ErrorAction SilentlyContinue }
-$exe = "C:\LLM\maya-flash\build-win\maya-nemochonk.exe"
+$exe = $Exe
 python C:\LLM\ds41-split\guard.py --min-free-gb 12 --interval 1 --log "$Log.mem" -- `
     $exe --backend cuda --model $Model --max-context $MaxContext --kv f16 --gpus 0 --ram-gb $RamGb `
     --ids 1 -n 0 *> $Log

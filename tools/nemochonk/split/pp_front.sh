@@ -12,6 +12,6 @@ case $MODE in
   record) export MAYA_NC_SPLIT_LISTEN=5152 MAYA_NC_SPLIT_RECORD=$ARG ;;
   fake)   export MAYA_NC_SPLIT_FAKE_BACK=$ARG ;;
 esac
-exec /root/maya/build-split/maya-nemochonk --backend cuda --model $G/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf \
+exec ${MAYA_EXE:-/root/maya/build-split/maya-nemochonk} --backend cuda --model $G/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf \
     --max-context 32768 --kv f16 --gpus 0,1 --mtp $G/mtp/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf \
     --ram-gb 99 --drafting mtp ${PP_RESERVE:+--reserve-gb $PP_RESERVE} --tokens "$IDS" -n "$N" > "$OUT.log" 2>&1
