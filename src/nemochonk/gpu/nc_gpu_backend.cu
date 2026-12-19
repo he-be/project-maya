@@ -19290,10 +19290,9 @@ class cuda_backend final : public backend {
     // sent to the back and its reply is taken only after the front has run its layers for the next chunk, so the
     // two machines work at the same time. The reply then goes through what run_tokens_batch does after the back for a
     // chunk without logits: the head's hidden state for MTP (last_h) and the MTP block's own pass over the chunk.
-    struct SeqGpu;  // (defined below)
     struct pending_run {
         bool on = false;
-        SeqGpu * st = nullptr;
+        void * st = nullptr;             // SeqGpu * (declared further down)
         const int32_t * tokens = nullptr;
         const float * embd = nullptr;
         int T = 0;
@@ -19312,7 +19311,7 @@ class cuda_backend final : public backend {
         net_recv(h_reply_, stream_bytes);
         if (g_prefill_timing.on) { g_prefill_timing.net_us += nc_us_since(pt_n0); ++g_prefill_timing.net_calls; }
         if (!mtp_) { return; }  // no logits and no MTP: run_tokens_batch does nothing more with the reply
-        SeqGpu & st = *p.st;
+        SeqGpu & st = *static_cast<SeqGpu *>(p.st);
         const int T = p.T;
         const int64_t pos0 = p.pos0;
         const int32_t * tokens = p.tokens;
