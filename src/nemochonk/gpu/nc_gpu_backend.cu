@@ -13774,6 +13774,7 @@ struct LayerGpu {
     uint8_t * dn_ram_parts[nc::kMaxNumaPools] = {};
     int       ram_n_parts = 0;
     uint64_t  up_part_stride = 0, dn_part_stride = 0;
+    bool      ram_registered = false;  // flash-local: up/dn_ram_parts[0] page-locked (MAYA_NC_RAM_REGISTER), staged by DMA
     uint32_t  n_vram = 0, n_ram = 0;
     uint32_t  layer_idx = 0;
     const uint8_t * h_up_src = nullptr;
@@ -15926,6 +15927,26 @@ class cuda_backend final : public backend {
                                         host_plain_allocs_.push_back(l.up_ram_parts[X]);
                                         host_plain_allocs_.push_back(l.dn_ram_parts[X]);
                                     }
+                                    // flash-local: MAYA_NC_RAM_REGISTER=1 page-locks the RAM experts so the prompt's
+                                    // staged experts go to the GPU by DMA straight from here (no memcpy into the
+                                    // staging buffer on one CPU thread, which ran at ~5 GB/s and took memory bandwidth
+                                    // from the CPU lane)
+                                    if (nh == 1 && env_flag("MAYA_NC_RAM_REGISTER") == 1) {
+                                        const size_t ubr = (size_t) n_ram * (size_t) up_ps, dbr = (size_t) n_ram * (size_t) dn_ps;
+                                        if (cudaHostRegister(l.up_ram_parts[0], ubr, cudaHostRegisterPortable) == cudaSuccess) {
+                                            if (cudaHostRegister(l.dn_ram_parts[0], dbr, cudaHostRegisterPortable) == cudaSuccess) {
+                                                l.ram_registered = true;
+                                                ram_registered_.push_back(l.up_ram_parts[0]);
+                                                ram_registered_.push_back(l.dn_ram_parts[0]);
+                                                ram_registered_bytes_ += ubr + dbr;
+                                            } else {
+                                                (void) cudaGetLastError();
+                                                cudaHostUnregister(l.up_ram_parts[0]);
+                                            }
+                                        } else {
+                                            (void) cudaGetLastError();
+                                        }
+                                    }
                                     l.ram_n_parts    = nh;
                                     l.up_part_stride = up_ps;
                                     l.dn_part_stride = dn_ps;
@@ -17909,8 +17930,8 @@ class cuda_backend final : public backend {
                             const double us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - t0).count();
                             d.pcie_gbps = (us > 10.0) ? ((4.0 * (double) bank_up_b) / (us * 1e3)) : 6.0;
-                            if (est_gpu_us_per_exp_ <= 0.0) {
-                                est_gpu_us_per_exp_ = ((double) (up_st + dn_st) / (std::max(1.0, d.pcie_gbps) * 1e3)) + 50.0;
+                            if (est_gpu_us_dev_[std::min<size_t>(di_idx, 7)] <= 0.0) {  // flash-local: per device
+                                est_gpu_us_dev_[std::min<size_t>(di_idx, 7)] = ((double) (up_st + dn_st) / (std::max(1.0, d.pcie_gbps) * 1e3)) + 50.0;
                             }
                         }
                         // Fixed deterministic prefill cost seed (matches 0977e596 sweet spot, frozen for session determinism)
@@ -18085,6 +18106,10 @@ class cuda_backend final : public backend {
             }
             std::fflush(stderr);
         }
+        if (ram_registered_bytes_ > 0) {
+            std::fprintf(stderr, "maya-nemochonk: RAM experts page-locked for direct prompt staging: %.1f GiB\n",
+                         ram_registered_bytes_ / 1073741824.0);
+        }
         split_init();
     }
 
@@ -18248,6 +18273,8 @@ class cuda_backend final : public backend {
         }
         plain_ram_allocs_.clear();
 #endif
+        for (void * rp : ram_registered_) { cudaHostUnregister(rp); }
+        ram_registered_.clear();
         for (void * pp : host_plain_allocs_) {
 #ifdef _WIN32
             if (pp) { _aligned_free(pp); }
@@ -20206,6 +20233,8 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> moe_c_up_ptrs_[nc::kMaxNumaPools];
     std::vector<const uint8_t *> moe_c_dn_ptrs_[nc::kMaxNumaPools];
     std::vector<void *> host_plain_allocs_;
+    std::vector<void *> ram_registered_;   // flash-local: cudaHostRegister'ed RAM expert parts (unregistered before free)
+    uint64_t ram_registered_bytes_ = 0;
     int32_t * h_moe_ids_ = nullptr;
     float *   h_moe_wts_ = nullptr;
     float *   h_moe_lat_ = nullptr;
@@ -20221,7 +20250,9 @@ class cuda_backend final : public backend {
     std::vector<uint8_t> moe_is_staged_;
     bool   prefill_stage_ok_ = false;
     double est_cpu_us_per_pair_ = 0.0;
-    double est_gpu_us_per_exp_ = 0.0;
+    double est_gpu_us_per_exp_ = 0.0;   // (unused since flash-local: est_gpu_us_dev_)
+    double est_gpu_us_dev_[8] = {};     // flash-local: one staged expert's time per device (the V100 on PCIe 3.0 x4
+                                        // and the 3090 on 4.0 x16 differ ~2x; one shared value mis-split both)
     std::vector<uint32_t> hot_order_;
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
@@ -23272,7 +23303,7 @@ class cuda_backend final : public backend {
                 });
                 int64_t total_ram_pairs = 0;
                 for (int32_t e : moe_ram_eids_) { total_ram_pairs += moe_c_cnt_[(size_t) e]; }
-                const double gpu_u = std::max(50.0, est_gpu_us_per_exp_);
+                const double gpu_u = std::max(50.0, est_gpu_us_dev_[std::min(7, (int) l.di)]);
                 const double cpu_p = std::max(0.5, est_cpu_us_per_pair_);
                 int best_k = 0;
                 double best_t = (double) total_ram_pairs * cpu_p;
@@ -23514,7 +23545,7 @@ class cuda_backend final : public backend {
                     if (b >= DevCtx::kStageBanks * DevCtx::kStageBatch) {
                         NCCK(cudaEventSynchronize(d.ev_stage_done[bank]));
                     }
-                    for (int i = 0; i < bc; ++i) {
+                    for (int i = 0; i < bc && !l.ram_registered; ++i) {
                         const int32_t rslot = moe_stage_rslots_[(size_t) (b + i)];
                         uint8_t * dst_up = h_stage_up_[bank] + (size_t) i * (size_t) l.up_stride;
                         uint8_t * dst_dn = h_stage_dn_[bank] + (size_t) i * (size_t) l.dn_stride;
@@ -23532,10 +23563,25 @@ class cuda_backend final : public backend {
                     for (int i = 0; i <= bc; ++i) { h_stage_meta_[bank][4 + i] = moe_stage_off_[(size_t) (b + i)] - base_p; }
                     h_stage_meta_[bank][9] = bc;
 
+                    if (l.ram_registered) {
+                        // the bank can be rewritten only after its last use (the same wait as above, also for the
+                        // first two banks of a layer: the previous layer's kernels on st may still read them)
+                        NCCK(cudaStreamWaitEvent(d.copy_h2d_stream, d.ev_stage_done[bank], 0));
+                        for (int i = 0; i < bc; ++i) {
+                            const int32_t rslot = moe_stage_rslots_[(size_t) (b + i)];
+                            NCCK(cudaMemcpyAsync(d.stage_up_d[bank] + (size_t) i * (size_t) l.up_stride,
+                                                 l.up_ram_parts[0] + (size_t) rslot * (size_t) l.up_part_stride,
+                                                 (size_t) l.up_stride, cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                            NCCK(cudaMemcpyAsync(d.stage_dn_d[bank] + (size_t) i * (size_t) l.dn_stride,
+                                                 l.dn_ram_parts[0] + (size_t) rslot * (size_t) l.dn_part_stride,
+                                                 (size_t) l.dn_stride, cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                        }
+                    } else {
                     NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
                     NCCK(cudaMemcpyAsync(d.stage_dn_d[bank], h_stage_dn_[bank], (size_t) bc * (size_t) l.dn_stride,
                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    }
                     NCCK(cudaMemcpyAsync(d.stage_meta_d[bank], h_stage_meta_[bank], 10u * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, d.copy_h2d_stream));
                     NCCK(cudaEventRecord(d.ev_stage_h2d[bank], d.copy_h2d_stream));
@@ -23682,7 +23728,8 @@ class cuda_backend final : public backend {
                 }
                 if (gpu_stage_us > 100.0) {
                     const double obs = gpu_stage_us / (double) n_stage_u;
-                    est_gpu_us_per_exp_ = (est_gpu_us_per_exp_ > 0.0) ? (0.7 * est_gpu_us_per_exp_ + 0.3 * obs) : obs;
+                    double & eg = est_gpu_us_dev_[std::min(7, (int) l.di)];
+                    eg = (eg > 0.0) ? (0.7 * eg + 0.3 * obs) : obs;
                 }
             }
 #endif
