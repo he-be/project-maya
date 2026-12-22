@@ -19941,8 +19941,6 @@ struct DevCtx {
     double       pcie_gbps = 0.0;
 };
 
-// flash-local: fill a RAM-tier expert buffer from the model file with unbuffered reads (O_DIRECT /
-// FILE_FLAG_NO_BUFFERING) so the copy does not also sit in the OS page cache; falls back to the mmap.
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 // flash-local: MAYA_NC_GPU_KEEPWARM - one block that spins `cycles` SM clocks (see keepwarm_init)
 __global__ void nc_gpu_spin_kernel(long long cycles) {
@@ -19950,34 +19948,6 @@ __global__ void nc_gpu_spin_kernel(long long cycles) {
     while (clock64() - t0 < cycles) {}
 }
 #endif
-static std::atomic<uint64_t> g_fill_direct_bytes{0}, g_fill_mmap_bytes{0};
-static inline void fill_from_file(uint8_t * dst, const uint8_t * mmap_src, tiers::DirectFile * df, uint64_t file_off,
-                                  size_t n) {
-    if (df && df->is_open() && df->is_direct()) {
-        // large ranges in parallel pieces (each thread has its own aligned bounce buffer)
-        const size_t piece = 64u << 20;
-        const int nt = (int) std::min<size_t>(8, (n + piece - 1) / piece);
-        if (nt <= 1) {
-            if (df->read_at(dst, n, file_off)) { g_fill_direct_bytes += n; return; }
-        } else {
-            const size_t per = (n + (size_t) nt - 1) / (size_t) nt;
-            std::atomic<bool> ok{true};
-            std::vector<std::thread> th;
-            for (int i = 0; i < nt; ++i) {
-                const size_t a = (size_t) i * per, b = std::min(n, a + per);
-                if (a >= b) { break; }
-                th.emplace_back([&, a, b]() {
-                    if (!df->read_at(dst + a, b - a, file_off + a)) { ok.store(false); }
-                });
-            }
-            for (auto & t : th) { t.join(); }
-            if (ok.load()) { g_fill_direct_bytes += n; return; }
-        }
-    }
-    g_fill_mmap_bytes += n;
-    std::memcpy(dst, mmap_src, n);
-}
-
 // flash-local: VRAM experts straight from the file. The plain path cudaMemcpy'd each expert from the mmap (one thread,
 // page faults on ZFS, ~0.2-1 GB/s, VRAM rising in steps); here MAYA_NC_VRAM_FILL_THREADS (8) threads each O_DIRECT-read
 // an expert's up and down rows into one of two pinned buffers and cudaMemcpyAsync them on their own stream (the
@@ -26024,9 +25994,7 @@ class cuda_backend final : public backend {
                                 pmc.PrivateUsage / 1073741824.0);
             }
 #endif
-            std::fprintf(stderr, "maya-nemochonk: RAM tier fill: %.1f GiB unbuffered, %.1f GiB from the mmap%s\n",
-                         g_fill_direct_bytes.load() / 1073741824.0, g_fill_mmap_bytes.load() / 1073741824.0,
-                         memline.c_str());
+            std::fprintf(stderr, "maya-nemochonk: RAM tier filled%s\n", memline.c_str());
             if (g_vram_fill_bytes.load() > 0) {
                 const double gib = g_vram_fill_bytes.load() / 1073741824.0, sec = g_vram_fill_us.load() / 1e6;
                 std::fprintf(stderr, "maya-nemochonk: VRAM expert fill: %.1f GiB from the file in %.1f s (%.2f GB/s)\n",
@@ -30187,7 +30155,7 @@ class cuda_backend final : public backend {
     }
 
     // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
-    void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
+    [[maybe_unused]] void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
         const size_t orig_sz = out.size();
         const int64_t len = st.len;
         if (len < 0 || len > n_ctx_) {
@@ -30341,7 +30309,7 @@ class cuda_backend final : public backend {
         kv.n = n_rows;
     }
 
-    void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
+    [[maybe_unused]] void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
         if (!data && n) { throw error("sequence state: no data"); }
         size_t off = 0;
         auto rd32 = [&]() -> uint32_t {
