@@ -1,0 +1,57 @@
+{
+ "_": "2026-12-22 production: v1.2.35 merge + background hot cache (MAYA_NC_PROMO_*, both machines; the back gets them through FLASH_ENV). NemoChonk-Flash MXFP4 (official experts, trunk Q8_0), network layer split: this server runs layers 0-33 on the V100 + 3090 and waits for the PC back (back.ps1 -Range 34:52, -MaxContext = this --max-context) on port 5152. MTP drafter on the front. 12/20 prompt speed: --reserve-gb 2 (prompt batch 2048), MAYA_NC_RAM_REGISTER=1 (the 3090 layers RAM experts page-locked, DMA staging), MAYA_NC_SPLIT_PIPE=1 (front and back at once); the back with MAYA_NC_RAM_REGISTER_BACK=0 (back.ps1 default). 12/20 cut 34 -> 30: with the MTP block the front had 1636 experts on SSD, and any SSD expert caps the prompt batch at 64 (44 tok/s in pi); the PC takes 3 more MoE layers (-RamGb 84). 12/19 v1.2.30 merge (flash-merge-1230): pictures (--mmproj from the official checkpoint, make_mmproj.py; tower on the V100 on demand), kept conversations (MAYA_NC_STATE_IO=1 + MAYA_Q4_SLOT_KEEP=1, CAP 2, 3 GiB; the back keeps its part in the PC RAM, MAYA_NC_SPLIT_STORE_MIB default 4096).",
+ "exe": "/root/maya-1235/build-split/maya-nemochonk",
+ "backend": "cuda",
+ "gpu": [
+  0,
+  1
+ ],
+ "args": [
+  "--backend",
+  "cuda",
+  "--model",
+  "/root/models/nemochonk-flash-MXFP4-q8_0/NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+  "--max-context",
+  "131072",
+  "--kv",
+  "f16",
+  "--gpus",
+  "0,1",
+  "--mtp",
+  "/root/models/nemochonk-flash-MXFP4-q8_0/mtp/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+  "--ram-gb",
+  "99",
+  "--drafting",
+  "mtp",
+  "--reserve-gb",
+  "2",
+  "--mmproj",
+  "/root/models/nemochonk-flash-common/mmproj-flash-official-bf16.gguf"
+ ],
+ "cwd": "/root/maya-1235",
+ "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
+ "chat_template": "/root/models/nemochonk-flash-common/tokenizer/chat_template.jinja",
+ "model_name": "nemochonk-flash-mxfp4",
+ "port": 8097,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "MAYA_NC_LAYER_RANGE": "0:30",
+  "MAYA_NC_SPLIT_LISTEN": "5152",
+  "MAYA_NC_RAM_REGISTER": "0,1",
+  "MAYA_NC_SPLIT_PIPE": "1",
+  "MAYA_NC_STATE_IO": "1",
+  "MAYA_Q4_SLOT_KEEP": "1",
+  "MAYA_Q4_SLOT_CAP": "2",
+  "MAYA_Q4_SLOT_MIB": "3072",
+  "MAYA_NC_EXP_PROMOTE": "1",
+  "MAYA_NC_PROMO_ASYNC": "1",
+  "MAYA_NC_PROMO_QUEUE": "8"
+ },
+ "log": "/root/maya-1235/nemochonk-flash-mx-split-mtp.log"
+}

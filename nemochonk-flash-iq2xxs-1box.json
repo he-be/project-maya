@@ -1,0 +1,54 @@
+{
+ "_": "2026-12-22 NemoChonk-Flash on llm-server alone: magnitudedev IQ2_XXS experts (10679fb4) + our trunk Q8_0 + MXFP4 MTP, hot cache, 128k, pictures, kept conversations, all 10 experts.",
+ "exe": "/root/maya-1235/build-split/maya-nemochonk",
+ "backend": "cuda",
+ "gpu": [
+  0,
+  1
+ ],
+ "args": [
+  "--backend",
+  "cuda",
+  "--model",
+  "/root/models/nemochonk-flash-IQ2_XXS-mag-q8_0/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS-mag-q8_0.gguf",
+  "--max-context",
+  "131072",
+  "--kv",
+  "f16",
+  "--gpus",
+  "0,1",
+  "--mtp",
+  "/root/models/nemochonk-flash-MXFP4-q8_0/mtp/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4-q8_0.gguf",
+  "--ram-gb",
+  "95",
+  "--drafting",
+  "mtp",
+  "--reserve-gb",
+  "2",
+  "--mmproj",
+  "/root/models/nemochonk-flash-common/mmproj-flash-official-bf16.gguf"
+ ],
+ "cwd": "/root/maya-1235",
+ "tokenizer": "/root/models/nemochonk-flash-common/tokenizer",
+ "chat_template": "/root/models/nemochonk-flash-common/tokenizer/chat_template.jinja",
+ "model_name": "nemochonk-flash-iq2xxs",
+ "port": 8097,
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "MAYA_NC_RAM_REGISTER": "0,1",
+  "MAYA_NC_STATE_IO": "1",
+  "MAYA_Q4_SLOT_KEEP": "1",
+  "MAYA_Q4_SLOT_CAP": "2",
+  "MAYA_Q4_SLOT_MIB": "3072",
+  "MAYA_NC_EXP_PROMOTE": "1",
+  "MAYA_NC_PROMO_ASYNC": "1",
+  "MAYA_NC_PROMO_QUEUE": "8"
+ },
+ "log": "/root/maya-1235/nemochonk-flash-iq2xxs-1box.log"
+}
