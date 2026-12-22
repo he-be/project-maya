@@ -397,7 +397,7 @@ class DirectFile {
             done += got;
         }
         return done == n;
-        }
+#endif
     }
 
   private:
