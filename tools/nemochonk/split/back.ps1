@@ -14,8 +14,8 @@ param(
     [string]$Replay = "",
     [int]$Loops = 1,
     [long]$KeepWarm = 0,
-    [string]$Log = "C:\LLM\maya-flash\split-back.log",
-    [string]$Exe = "C:\LLM\maya-flash\build-win\maya-nemochonk.exe",
+    [string]$Log = "C:\LLM\maya-flash-1235\split-back.log",
+    [string]$Exe = "C:\LLM\maya-flash-1235\build-win-1235\maya-nemochonk.exe",
     [switch]$Trace
 )
 $env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
