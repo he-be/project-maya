@@ -27024,6 +27024,7 @@ class cuda_backend final : public backend {
     // the fixed state (serialize_fixed), every attention layer's K/V/index rows up to the sequence's length, the MTP
     // layer's rows and hidden rows; on the network split the back keeps its part under a handle (written here).
     bool state_io() const override {
+        if (!net_ && !net_in_) { return true; }  // upstream's own bytes (serialize_seq)
         static const bool on = env_flag("MAYA_NC_STATE_IO") == 1;
         return on && state_io_ok();
     }
@@ -27042,6 +27043,16 @@ class cuda_backend final : public backend {
     }
     void seq_write_impl(int32_t seq, std::vector<uint8_t> & out) {
         need(seq);
+        if (!net_ && !net_in_) {
+            drain_mixed_helper_if_needed();
+            SeqGpu & s1 = *seqs_[(size_t) seq];
+            if (mtp_) {
+                if (tp_) { flush_mtp_tp(s1); }
+                else { flush_mtp_pipe(s1); }
+            }
+            serialize_seq(s1, out);
+            return;
+        }
         if (!state_io_ok()) { throw error("cuda backend: this backend does not write states"); }
         SeqGpu & st = *seqs_[(size_t) seq];
         if (mtp_) { flush_mtp_pipe(st); }
@@ -27085,6 +27096,11 @@ class cuda_backend final : public backend {
     }
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
         need(seq);
+        if (!net_ && !net_in_) {
+            drain_mixed_helper_if_needed();
+            load_seq(*seqs_[(size_t) seq], data, n);
+            return;
+        }
         if (!state_io_ok()) { throw error("cuda backend: this backend does not read states"); }
         SeqGpu & st = *seqs_[(size_t) seq];
         size_t off = 0;
@@ -30155,7 +30171,7 @@ class cuda_backend final : public backend {
     }
 
     // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
-    [[maybe_unused]] void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
+    void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
         const size_t orig_sz = out.size();
         const int64_t len = st.len;
         if (len < 0 || len > n_ctx_) {
@@ -30309,7 +30325,7 @@ class cuda_backend final : public backend {
         kv.n = n_rows;
     }
 
-    [[maybe_unused]] void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
+    void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
         if (!data && n) { throw error("sequence state: no data"); }
         size_t off = 0;
         auto rd32 = [&]() -> uint32_t {
