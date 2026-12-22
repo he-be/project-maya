@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -2870,6 +2871,12 @@ serve_session::~serve_session() = default;
 int serve_session::run() {
     impl & P = *p_;
     P.say(strf("maya-nemochonk: session is up (serve, context %lld)", (long long) P.n_ctx));
+#if !defined(_WIN32)
+    // flash-local: the server ends the engine with QUIT and waits for it. A SIGTERM to the whole process group
+    // (llama-swap, systemd) ended it at once in main()'s handler: the expert profile and the conversations were lost.
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
+#endif
     // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
     if (P.n_par > 1) {
         P.slots[0]->cv->load();
