@@ -495,7 +495,9 @@ members' bands against the device's kernels bit for bit.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default) |
+| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default); also turns on `MAYA_DS4_LAST_WINDOW` unless set to `0` |
+| `MAYA_DS4_LAST_WINDOW` | off | `1` (or `DS4_LAST_WINDOW=1`): evaluates a cold prompt's last token in its own 1-token decode window after checkpoint 1, matching prefix-reused runs bit for bit (`reasoning_content` included) instead of mixing chunked FP16 prefill with 1-token decode; auto-on under `--repeatable` or `MAYA_DS4_LANE_PARITY=1` (`0` forces off) |
+| `--repeatable` (CLI flag) | off | deterministic solo and concurrent parity across all GPUs and quant types: turns on `MAYA_DS4_LAST_WINDOW`, pins expert placement (`--no-expert-cache`, no PCIe lane split), and keeps `expert-profile.bin` read-only |
 | `MAYA_DS4_LANE_PARITY_SCALAR` | off | `1` (tests): the CPU lane's parity rows in their scalar form - the same bits, slower |
 | `DS4_LANE_PARITY_DEBUG` | off | set (debugging): the log names the first two layers that do not take the parity path, and why |
 | `DS4_DUMP_ACC` | off | `<file>` (debugging): every layer's output written to the file, a record a pass `[layer, T, dim]` then T x dim floats - to see where two placements' hidden states part. Large; never for normal use |
@@ -713,7 +715,8 @@ context shares the memory beside the model among the N conversations.
 - **Two or more:** their rounds go through the model together. Each request's DSpark drafter guesses its next tokens
   (its share of a 16-row window: up to 7 drafts for two at once, 3 for four), and every request's token and drafts
   are verified in one step; a request whose drafts are rejected undoes only its own rows. A round with no drafts
-  (the drafter's confidence too low, or `--dspark off`) is a token of each. With `MAYA_DS4_DRAFT_COST=1` (opt-in, the
+  (the drafter's confidence too low, or `--dspark off`) is a token of each. With `MAYA_DS4_DRAFT_COST=1` (opt-in on non-HIP;
+  default-on on HIP when all experts are GPU-resident; the
   [row](#deepseek-long-prompts-read-without-the-second-halfs-work) beside `MAYA_DS4_DSPARK_CUM`'s) the windows are
   sized together by what the step's rows cost. The dense weights, the router and the
   experts the requests share are read once for all of them, and each request's attention reads its own
@@ -1078,10 +1081,23 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 | `MAYA_DS4_FLY_MIN_P` | 0.02 | with `MAYA_DS4_FLY_WINDOW`: the kept draft's probability on its row must be at least this share of the row's largest (at the request's temperature, 1 when greedy; raw logits, no penalties or `logit_bias`); `<= 0`: no check. With both checks off nothing stops a token the target finds wild |
 | `MAYA_DS4_FLY_STATS` | off (0) | `1` (with `MAYA_DS4_FLY_WINDOW`): every 256 verify windows one stderr line with `windows`, `drafts`, `fly_deferred` (rejections kept) and `fly_rejected` (windows that still ended on a rejection) |
 | `MAYA_DS4_LOOKUP_TRUST` | on (1) | with the prompt lookup (`--suffix-draft`) beside DSpark: a lookup whose match is long (12 tokens or more) and whose windows of that match length measured holding (90% of their drafts) is verified alone, DSpark's draft not made that round (`verify()` seeds the drafter with the kept tokens as after any window); its round counts in the policy with the draft's measured time added. Greedy, decode tok/s vs the lookup off, code / tool calls: Gorgon Halo Maya-S +17% with it, +14% without; 3x V100 `--tp 2` Maya-XS +7.2% / +1.6%; 1x V100 + RAM +10% / +11%; chat within +-2% either way. `0`: every round drafts first; a request's `strata_tune` `lookup_trust` (0/1) sets it for that request |
-| `MAYA_DS4_DRAFT_COST` | off (0) | opt-in until measured on GPUs. `1`: DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The same tokens: every draft is still verified, only how many are verified changes. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (DS4_DRAFT_COST)`); `DS4_DRAFT_COST=1` works too |
+| `MAYA_DS4_DRAFT_COST` | off (0) on non-HIP; on on HIP when all experts are GPU-resident | Default off on non-HIP builds; on HIP builds defaults on when all experts are GPU-resident (`cpu == 0 && ram == 0`) and off otherwise. Explicit `0` or `1` always overrides. When enabled, sizes DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The same tokens: every draft is still verified, only how many are verified changes. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (DS4_DRAFT_COST)`); `DS4_DRAFT_COST=1` works too |
 | `DS4_DSPARK_LAZY` | on (1) | DSpark drafting: the drafter's head, markov steps and confidences run only for the rows the round's cut (`--dspark-conf`, `MAYA_DS4_DSPARK_CUM`, `DS4_DSPARK_MAX`) can still keep, in up to three steps, the cut checked on the host after each; a head on one device only (a tensor-parallel head group and `DS4_DSPARK_DUMP` run every row). The same drafts and tokens. `0`: every row, as before |
 | `MAYA_DS4_DRAFT_MAX` | off (0) | opt-in cost gate under `--parallel`. `N` (1 or more): at most N conversations draft in a step; with more wanting a draft the round drops every draft (a token of each), as it already does when no drafter group fits one pass. On a TP4 host with a CPU lane, drafting in groups gained 38% at one conversation but cost 8-21% aggregate at 4-8 conversations; `3` (the conversations one DSpark pass of 3 holds) kept the 1-2 conversation gain and restored the 6-8 conversation throughput to the drafting-off level |
 | `--suffix-draft` (maya-ds4) | 3 (on, NVIDIA and AMD) | (the dashboard's Models page: Prompt lookup) prompt lookup beside DSpark: where the answer repeats earlier context (code edits, quoted text), a round verifies the tokens that followed that earlier occurrence (up to 15, past DSpark's block) instead of DSpark's drafts, when its first token agrees with DSpark's and the measured round times and acceptance say it commits more tokens a millisecond. The same tokens (greedy: identical; sampled: every token still the model's own draw). 9 GPUs (RTX 3090 + 8x RTX 5060 Ti), Mix-256G, `--tp 8`: whole-file edits 84 -> 111 and 96 -> 144 tok/s, ordinary answers unchanged. Without DSpark (`--dspark none` or `off`, or a round after DSpark's drafts all fell below their confidence) the lookup's drafts are weighed against a plain step the same way: EXL3 3.5 bpw, `--tp 8`, no DSpark, a whole-file edit 48 -> 166 tok/s, a JSON list 57 -> 154, prose unchanged. The value is the shortest match it proposes from; `--suffix-draft 0` turns it off; a request's `strata_tune` `suffix_draft` (0/1) sets it for that request. On AMD its long verify windows (up to 16 tokens) do not always give the same bits as the short ones, so a greedy answer can take another word at a near-tie (the same quality); a Strix Halo with DSpark: a whole-file edit 46 -> 58 tok/s, ordinary answers unchanged |
+
+## DeepSeek: the link between two engines
+
+With `--mixed-gpus split` both engines run on the same PC. The launcher keeps their TCP link on `127.0.0.1`.
+For a split across PCs, set both addresses on the engine running `--part-serve`, or leave both unset.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_POOL_BIND` | all IPv4 interfaces | Local IPv4 address to listen on, e.g. `192.0.2.2`. The front connects to this address with `--remote-part`. |
+| `MAYA_POOL_PEER` | any front | Source IPv4 address of the front as seen by the part, e.g. `192.0.2.1`. The part closes other connections and keeps listening. |
+
+Use numeric addresses, not host names, `0.0.0.0` or `255.255.255.255`. An incomplete or invalid pair stops the
+listener from starting. The address check neither authenticates the front nor encrypts the link; use a trusted network.
 
 ## DeepSeek: which way a prompt goes, and its buffers
 
@@ -1657,7 +1673,7 @@ old kernel's sums (1, 3 and 40 rows, and the pair kernel of `MAYA_DS4_ROUTE_FUSE
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_ROUTER_BF16` | on (AMD), off (NVIDIA) | `1`: a BF16 router stays BF16 on the GPU (half the bytes, the same bits); `0`: the F32 copy, as before |
+| `MAYA_DS4_ROUTER_BF16` | on (AMD), off (NVIDIA) | `1`: a BF16 or F16 router stays half-precision on the GPU (half the bytes, exact F32 widening); `0`: the F32 copy, as before |
 | `MAYA_DS4_ROUTER_CHECK` | off | `1`: every BF16 router checked at load against the F32 copy and the old kernel's sums |
 
 The HC mix and split (`hc_mix`, then a one-warp `hc_split`) run twice a layer. Where they are not fused as above,
@@ -1895,6 +1911,7 @@ against the host's sums on two GPUs and times them.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_AR2` | `1` on NVIDIA, `0` on AMD | a group of two's prompt-chunk all-reduces: `1` pipelined in one launch, the same sums; `2` FP16 on the wire (half the bytes, the sums FP16's); `0`: as before v1.1.55 |
+| `DS4_XFER_TIMEOUT_S` | 600 | Intel GPUs with `MAYA_SYCL_MULTI_DEVICE` (a layer split across cards): the hand-offs between cards wait on the host - the producer for its device-to-host copies, the consumer for the flag - and a flag that arrives no sooner than this many seconds writes one line and ends the process (a worker thread that never returns would leave the watchdog nothing to restart). The first use of a kernel compiles it, which can take minutes on these drivers, so the default is 600 |
 | `DS4_AR_F16` | on (FP16 on the wire) | a group of three members or more: `0` sums the members' partials exactly, in FP32 and in member order, in the decode (`ar_rs_kernel`) and in a prompt chunk's all-reduce (`allreduce_dma`: the same pieces' schedule with the FP32 rows, twice the bytes over PCIe - on 4x CMP 170HX at PCIe Gen2, `--tp 4`, a 32K prompt reads at 1,276 tok/s against 1,618 with FP16); unset or `1`: FP16 partials and sums (half the bytes; each partial rounded and clamped to FP16's range). Before this, `0` reached the decode only. The host-summed path (`MAYA_DS4_AR_HOST`, five members or more) stays FP16 |
 | `DS4_AR_ZC_BLOCKS` | 1024 | the grid of a prompt chunk's zero-copy all-reduce kernels at most (three members or more: the sums and the gather read over PCIe from host memory). Their threads mostly wait on those loads, so a full grid holds every SM and the compute it should overlap (the next attention slab's) waits; a few blocks keep the link as busy. The same bits at any value. 4x CMP 170HX, PCIe Gen2 x16, `--tp 4`, `DS4_AR_F16=0`, 32K prompt: 1,273 tok/s at 1024; 1,382-1,402 at 4; 1,340 at 2; 1,175 at 1. A faster link wants more |
 | `MAYA_DS4_MOE_LATE_PART` | off (0) | `1`: a tensor-parallel group's decode MoE sums the members' partials first and adds the host's answer (the CPU lane's / helper's experts) after that all-reduce, on every member, in F32 - instead of the lead waiting for the answer before it joins the all-reduce. The answer is no longer rounded with the lead's partial, so the answers can change (not with the per-pick lane answers or `MAYA_MIXED_HELPER`) |
@@ -1955,6 +1972,7 @@ choices. Opt-in until measured on GPUs.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MARKOV_Q8` | off (0) | `1`: the DSpark markov head as Q8_0 blocks (half its bytes and memory; the drafts may change, the verified answers do not) |
+| `MAYA_DS4_MTP_QUANT` (`DS4_MTP_QUANT`) | `mxfp4` on F32 FITQ drafters; off (native EXL3) on EXL3 packs | re-quantizes DSpark routed experts (`mtp.*.ffn.experts.*`) on first load into `mxfp4`, `q2_k`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `q3_k`, or `iq4_xs` and caches them under `<pack>/mtp-<tag>-L<il>.bin` (on EXL3 3.5 bpw, `iq2_xxs` shrinks the 6-bit DSpark experts from 10.21 GB to 3.50 GB, freeing 6.71 GB of VRAM on the drafter GPU for extra trunk experts; every draft is still verified by the trunk) |
 
 `MAYA_DS4_DRAFT_GPU` instead names the GPU IDs printed at startup, including GPUs in different target TP groups.
 For a target split over a two-card group and a third card, `2` puts every drafter block on GPU 2; `0,1,2` puts one
@@ -2656,8 +2674,29 @@ has its own kernel for its `_gfx12` WMMA, opt-in (`DS4_INDEX_TC_GFX12=1`; a 2 x 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_INDEX_TC` | on for AMD `gfx11` (RDNA 3 / 3.5); off on NVIDIA and other AMD cards | `0`: the portable kernel on AMD too (the log says so). `1` on NVIDIA (compute capability 8.0+): the tensor cores' kernel (int8 MMAs); the first eligible indexer call logs the selected path, including a fallback on older cards |
+| `DS4_INDEX_TC` | on for AMD `gfx11` (RDNA 3 / 3.5); off on NVIDIA and other AMD cards | `0`: the portable kernel on AMD too (the log says so). `1` on NVIDIA (compute capability 8.0+): the tensor cores' kernel (int8 MMAs); the first eligible indexer call logs the selected path, including a fallback on older cards. Multi-conversation batching (`index_score_rows`) falls back to per-run dispatch when enabled so single and batched picks stay aligned |
 | `DS4_INDEX_TC_GFX12` | off | `1`: on RDNA 4 (`gfx12`) the indexer's scores on its WMMAs too (the last bits differ from the portable kernel, as on gfx11); `DS4_INDEX_TC=0` still turns every AMD card off |
+| `DS4_INDEX_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121` (Blackwell, CUDA 12.8+): native `sm_120a` MXFP4 `m16n8k64` indexer for `kKvFp4p` keys (`T >= 32` or `n >= 2048`). Falls back to portable kernel on older GPUs or when `DS4_INDEX_TC=0`; multi-conversation batching falls back to per-run dispatch when active |
+| `DS4_UNPACK_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121`: hardware FP4 KV unpack (`cvt.rn.f16x2.e2m1x2`) for `kKvFp4` attention rows; falls back cleanly to portable unpack on unsupported GPUs |
+| `DS4_ATTN_SM120A` | off (0) | opt-in, CUDA `sm_120`/`sm_121`: fused hardware-FP4 sparse decode attention (`d == 512`, `kKvFp4`) with 4-way split-KV at `T == 1` (changes summation order); falls back to portable attention when declined or unsupported |
+| `DS4_FUSED_MOE_ACC` | off (0) | opt-in, CUDA `sm_80+` EXL3 (`fmt == 0`) non-mixed prompt batches: fuses weighted MoE scatter-add (`atomicAdd`, non-deterministic expert order) into `set_down` and reuses `c.y` for larger groups. FITQ (`fmt == 5`) and GGUF always stay on C-row batches with standard combine; explicit `0` also disables `DS4_MOE_SLAB_AR` |
+| `DS4_PREROT_DOWN` | off (0) | opt-in (with `DS4_FUSED_MOE_ACC=1`): pre-rotates EXL3 `set_down` inputs (`k2 <= 8`, aligned `h16`) |
+| `DS4_MOE_SLAB_AR` | off (0) | opt-in (`2..4`), CUDA EXL3 (`fmt == 0`, `nm > 2`, `T >= 3072`): splits MoE prompt work into slabs to overlap all-reduce; requires fused EXL3 accumulation and respects `DS4_FUSED_MOE_ACC=0` |
+| `DS4_EG_Q8` | off (0) | opt-in: quantises F16 `engram.wkv` projection weights to `Q8_0` at load instead of converting to BF16 (changes precision) |
+| `DS4_HC_BF16` | off (0) | opt-in: stores `hc_attn_fn` / `hc_ffn_fn` weights in BF16 instead of F32 (rounds F32/F16 inputs to BF16) |
+| `DS4_HC_INV_REUSE` | off (0) | opt-in (`hc == 4`): reuses the inverse RMS norm computed during `hc_post_inplace` or the fused `allreduce_host` epilogue in `hc_mix_chunk` instead of running `hc_mix_scale` (changes FP32 reduction order) |
+| `DS4_EG_TP` | off (0) | opt-in (`nm > 1`): input-shards `engram.wkv` across TP ranks and all-reduces the partial projections (changes reduction order) |
+| `DS4_GATE_BLAS` | off (0) | opt-in (`T >= 32`): computes prompt router logits via `cublasSgemm` instead of `gemv_f32` (changes summation order); falls back to `gemv_f32` if BLAS returns `CUBLAS_STATUS_NOT_SUPPORTED` |
+| `DS4_PREFILL_CPU_EXPERTS` | off (0) | opt-in, EXL3 (`fmt == 0`) groups with confirmed host-reducer transport (`nm > 2`, `bflags` allocated, no peer chunk transport): offloads selected prompt experts to CPU workers |
+| `DS4_AR_HOST_PIN` | off (0) | opt-in: pins `HostReducer` worker threads to NUMA-local cores intersected with the process's allowed CPU affinity mask (`sched_getaffinity` on Linux) |
+| `DS4_YOCO_CACHE` | off (0) | opt-in (multi-chunk prefill, `>= DS4_YOCO_CACHE_MIN_TOK` tokens, default `16384`): temporarily caches hot pre-YOCO host experts inside idle post-YOCO / MTP VRAM slots after synchronous host backup; falls back cleanly without publishing slot metadata if backup fails |
+| `DS4_TREE_SPEC` | off (0) | opt-in (alias `MAYA_DS4_TREE_SPEC`), greedy multi-GPU decode: adaptive Markov tree speculative verification capped to the request's remaining output budget (`DS4_TREE_MAX_T`, `DS4_TREE_MARGIN`, `DS4_TREE_EV_THRESH`) |
+| `DS4_SFX_EXT` | off (0) | opt-in (alias `MAYA_DS4_SFX_EXT`), greedy decode with `--suffix-draft`: extends DSpark chains using matching suffix-table continuations |
+| `DS4_MTP_GRAPH` | off (0) | opt-in (alias `MAYA_DS4_MTP_GRAPH`), CUDA host-free MTP blocks: captures a static CUDA graph for `mtp.0..2` when `p0 >= win` |
+| `DS4_MOE_T1_OL` | on (1) | (alias `MAYA_DS4_MOE_T1_OL`) EXL3 `T == 1` decode: overlaps `moe_down` with CPU MoE and adds CPU/shared outputs in `wait_seq_add` in the same F32 order (`0` disables) |
+| `DS4_TP_ROT_BAL` | on (1) | (alias `MAYA_DS4_TP_ROT_BAL`) EXL3 uneven TP FFN splits: balances 128-block rotation offsets by per-GPU free VRAM headroom (`0` disables) |
+| `MAYA_EXL3_MV12_MINB5` | unset (auto) | CUDA `sm_80+` EXL3 6-bit (`K2=12`, `cb=2`) `mv_kernel_k12_v2`: unset selects the 5-block/SM variant by comparing block-wave counts (`ceil(blocks / (5 * sms)) < ceil(blocks / (3 * sms))`); `0` disables it; a positive integer overrides the cutoff in blocks |
+| `MAYA_EXL3_MV12_OCC` | on (1) | CUDA `sm_80+` EXL3 6-bit (`K2=12`, `cb=2`): queries SM occupancy against `mv_kernel_k12_v2` for eligible dispatch (`0` falls back to generic `mv_kernel` occupancy) |
 | `DS4_ROUTER_ROWS` | `1` | the router's gate GEMV for more than one token. `1`: the rows kernel for every T > 1; `2`: a decode window's rows (up to 16 tokens) take the one-token kernel, a row of blocks a token, and a prompt chunk keeps the rows kernel - faster verify rounds on RTX 3090s; `0`: the one-token kernel for every T. The same bits in every case. With `MAYA_DS4_ROUTE_FUSE=2` the setting covers its pair kernel too (the layer's gate and the next layer's in one launch): `2` / `0` run a decode window's rows on the one-token pair kernel, a row of blocks a token |
 
 ## Qwen-3.8-Flash-Next (CYBER-FROST)
@@ -3250,7 +3289,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's
 | `IK2_SPLIT_EARLY` | Windows with two NVIDIA GPUs: when the experts to pin would pass what Windows lets the engine pin, or the free RAM | Inkling 2 with `--gpus 2`: the second GPU takes its experts before the rest is pinned in RAM, so the experts it holds take no RAM (#1381). `1`: always (tests); `0`: never (pinned first, as before) |
 | `IK2_ARC_TUNE` | on (Intel Arc A-series cards on native Linux only) | an A-series card on native Linux gets its own kernel settings (fewer rows a sub-group in the experts' kernels, the large register file, a smaller staging for a larger VRAM tier; the same sums) and, with the `i915` driver, the driver's faster kernel submission; any of them set by hand is kept (#1481). `0`: not the kernel settings; `1` (tests): them on any Intel GPU and system. B-series cards, Windows and WSL2: none of it |
 | `MAYA_SYCL_MAX_ALLOC_MB` | not set | tests: the Intel build behaves as if the driver gave at most this many MiB in one device allocation (an A-series card on native Linux gives 4 GiB), so the engine's split of large allocations into pieces runs on any card |
-| `MAYA_SYCL_MULTI_DEVICE` | not set (one card) | maya-nemochonk's Intel build: the Arc cards named by `--gpus` as separate devices (a queue and its memory each, peer copies where the driver offers them); the setup writes `1` into a config that runs on two or more cards. Other Intel engines stay on one card |
+| `MAYA_SYCL_MULTI_DEVICE` | not set (one card) | Maya's Intel engine layer: the Arc cards named by the config as separate devices (a queue and its memory each, peer copies where the driver offers them); the setup writes `1` into a config that runs on two or more cards (Qwen4-35B-A3B, NemoChonk, GLM-5.3-Flash · Maya-XS). Other Intel engines stay on one card |
 | `IK2_LANE_WAIT` | on (lane parity, NVIDIA) | a token's end waited for in short pauses between looks at the stream, so the lane's thread on the same core's second logical CPU keeps its speed; `0`: the driver's own wait. The same answers |
 | `IK2_AHEAD` | `0` (off); `4` on Intel GPUs where `IK2_HFETCH` is on (on Windows by default) | tests: on the offload path, mode A, the next layer visit's `n` likely picks (its router on this visit's input) copied into staging ahead, on GPU 0 and on each card of the split that fetches - the same answers (the same bytes and kernels, only when a copy happens). Off by default on NVIDIA and AMD cards: the guesses miss too often for the extra copies to pay. On Intel GPUs with `IK2_HFETCH` on, the look-ahead's copies follow the visit's own (`0`: off there too) |
 | `IK2_HFETCH` | on by default on Intel GPUs on Windows (the offload path, one GPU, mode A); off on Intel GPUs on Linux; not a setting on NVIDIA and AMD cards | `0`: off (the copy kernel, as before). `1`: on, on Linux too. Intel GPUs: a token's experts that are fetched from RAM are copied by the host while the experts the card already holds run, the fetched ones right after - the same answers. Measured on an Arc B580 on Windows; on Linux through WSL2 it was not a gain in our test, so it is off there unless set |
@@ -3388,9 +3427,50 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 ## Qwen4-35B-A3B
 
 Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md).
+See [Choosing the GPU cache](QWEN4.md#choosing-the-gpu-cache) for KVarN, FP16 tails and CUDA prefill.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+
+## NemoChonk Nano: the CPU lane's flow pipeline
+
+On one socket, the CPU lane runs a layer's RAM experts as one "flow": a single barrier, with every thread taking the
+next up or down band as soon as it is ready. `MAYA_NC_CPU_FLOW=0` runs the same bands as two passes (all up bands,
+then all down bands) instead. The default (`1`) is today's behaviour.
+
+Each output row is still computed once, by the same kernel, so answers agree with the default within the engine's
+usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-core Cascade Lake-X (i9-10940X, two RTX 30-series GPUs, about
+11,600 of the 14,300 routed experts in RAM) it raised Maya-L decode with drafting off from 28.8 to 49.2 tok/s, and
+Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
+those already take the two-pass path.
+
+## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
+
+When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
+switched-out conversation's full state (sparse-attention KV cache in its active F16/Q8/F32 format, indexer KV,
+GDP recurrent/conv state, optional MTP state, and restore points) in host RAM so resuming it later reads only the new
+turn's tokens instead of re-prefilling from token 0. On clean shutdown (`QUIT`), parked and live conversations are
+written with CRC-32 checksums to a `.ncslots` file on disk and reloaded on the next start when the model, engine
+version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, and SYCL), including `--kv auto`,
+`--kv-streaming on`, and multi-GPU TP/pipeline layouts.
+
+- `MAYA_NC_SLOT_KEEP` (default `0`): `1` enables RAM parking on conversation switches and `.ncslots` disk persistence across restarts.
+- `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
+- `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
+- `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+
+The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
+`MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
+unset.
+
+## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
+| `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
