@@ -1041,6 +1041,63 @@ int run(int argc, char ** argv) {
             }
             finite_and_dump(n_prompt);
             if (smp) { smp->accept(prompt_ids.data(), prompt_ids.size()); }
+            // flash-local: MAYA_NC_FORCE_IDS=file feeds these tokens after the prompt in steps of MAYA_NC_FORCE_CHUNK
+            // (default 4, like an MTP verify step) through the decode path, and times it (fixed text, for comparing
+            // expert placements); the normal generation (-n) follows
+            if (const char * fe = std::getenv("MAYA_NC_FORCE_IDS"); fe != nullptr && *fe) {
+                std::ifstream fin(std::filesystem::u8path(fe), std::ios::binary);
+                if (!fin) { throw nc::error(std::string("MAYA_NC_FORCE_IDS: cannot open ") + fe); }
+                std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+                std::vector<int32_t> fids;
+                std::string cur;
+                for (char c : text) {
+                    if (c >= '0' && c <= '9') { cur.push_back(c); }
+                    else if (!cur.empty()) { fids.push_back((int32_t) std::strtoll(cur.c_str(), nullptr, 10)); cur.clear(); }
+                }
+                if (!cur.empty()) { fids.push_back((int32_t) std::strtoll(cur.c_str(), nullptr, 10)); }
+                const char * ce = std::getenv("MAYA_NC_FORCE_CHUNK");
+                const int chunk = std::max(1, ce ? std::atoi(ce) : 4);
+                std::ofstream force_dump;
+                if (const char * fd = std::getenv("MAYA_NC_FORCE_DUMP"); fd && *fd) {
+                    force_dump.open(std::filesystem::u8path(fd), std::ios::binary);
+                }
+                const auto tf0 = std::chrono::steady_clock::now();
+                auto tq = tf0;
+                int64_t steps = 0, steps_q = 0;
+                const size_t quarter = std::max<size_t>(1, fids.size() / 4);
+                size_t next_q = quarter;
+                for (size_t i = 0; i < fids.size(); i += (size_t) chunk) {
+                    nc::seq_input fin_in;
+                    fin_in.n = (int32_t) std::min<size_t>((size_t) chunk, fids.size() - i);
+                    fin_in.tokens = fids.data() + i;
+                    nc::append_options fo;
+                    fo.logits = nc::logits_mode::last;
+                    fo.logits_out = &logits;
+                    be->append(seq, fin_in, fo);
+                    ++steps;
+                    // MAYA_NC_FORCE_DUMP=file: the logits of the last position of every 16th step (float32, n_vocab each)
+                    if (force_dump && (steps % 16) == 0) {
+                        force_dump.write(reinterpret_cast<const char *>(logits.data()),
+                                         (std::streamsize) (bi.n_vocab * sizeof(float)));
+                    }
+                    if (i + (size_t) chunk >= next_q) {
+                        const auto tn = std::chrono::steady_clock::now();
+                        say(strf("maya-nemochonk: forced decode up to %zu: %.2f ms/step in this part",
+                                 std::min(i + (size_t) chunk, fids.size()),
+                                 std::chrono::duration<double, std::milli>(tn - tq).count() /
+                                     (double) std::max<int64_t>(1, steps - steps_q)));
+                        steps_q = steps;
+                        tq = tn;
+                        next_q += quarter;
+                    }
+                }
+                const double fms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+                const nc::backend_counters fbc = be->counters();
+                say(strf("maya-nemochonk: forced decode: %zu tokens, %lld steps of %d, %.1f ms, %.2f ms/step, %.2f ms/token; expert_hits %llu/%llu",
+                         fids.size(), (long long) steps, chunk, fms, fms / (double) std::max<int64_t>(1, steps),
+                         fms / (double) std::max<size_t>(1, fids.size()),
+                         (unsigned long long) fbc.expert_hits, (unsigned long long) fbc.expert_lookups));
+            }
             const auto t_prompt = std::chrono::steady_clock::now();
             for (int64_t k = 0; k < a.n_predict; ++k) {
                 const int32_t tok = smp ? smp->sample(logits.data()) : greedy_pick(logits.data(), bi.n_vocab);

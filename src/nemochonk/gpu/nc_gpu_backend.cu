@@ -85,6 +85,9 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -15962,6 +15965,13 @@ static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt
 static constexpr int kBatchMax = 64;
 static constexpr int kVerifyWindow = 8;
 
+// flash-local: the background hot cache (both MAYA_NC_EXP_PROMOTE=1 and MAYA_NC_PROMO_ASYNC=1)
+static bool promo_async_env() {
+    const char * a = std::getenv("MAYA_NC_PROMO_ASYNC");
+    const char * p = std::getenv("MAYA_NC_EXP_PROMOTE");
+    return a && std::atoi(a) == 1 && p && std::atoi(p) == 1;
+}
+
 struct DevMat {
     uint8_t *      d = nullptr;
     uint32_t       type = 0;
@@ -16111,6 +16121,11 @@ struct LayerGpu {
     int       ram_n_parts = 0;
     uint64_t  up_part_stride = 0, dn_part_stride = 0;
     bool      ram_registered = false;  // flash-local: up/dn_ram_parts[0] page-locked (MAYA_NC_RAM_REGISTER), staged by DMA
+    // flash-local: background hot cache (MAYA_NC_PROMO_ASYNC=1): one spare VRAM slot that the next promoted expert is
+    // copied into, the decayed use count of each expert, and the events after which the spare slot may be written
+    int32_t   spare_slot = -1;
+    std::vector<float> promo_crf;
+    cudaEvent_t spare_ev[2] = {nullptr, nullptr};
     uint32_t  n_vram = 0, n_ram = 0;
     uint32_t  layer_idx = 0;
     const uint8_t * h_up_src = nullptr;
@@ -17744,6 +17759,17 @@ class cuda_backend final : public backend {
             init_profile_path();
             load_expert_profile();
         }
+        if (const char * rt = std::getenv("MAYA_NC_ROUTE_TRACE")) {
+            if (*rt && route_trace_ == nullptr) {
+                route_trace_ = std::fopen(rt, "wb");
+                if (route_trace_ != nullptr) {
+                    std::fwrite("MRT1", 1, 4, route_trace_);
+                    const uint32_t hdr[2] = {(uint32_t) n_exp_, (uint32_t) k_};
+                    std::fwrite(hdr, sizeof(uint32_t), 2, route_trace_);
+                    std::fprintf(stderr, "[maya-nc] route trace -> %s\n", rt);
+                }
+            }
+        }
         if (const char * po = std::getenv("MAYA_NC_EXPERT_PROFILE_OUT")) {
             if (*po) { profile_out_path_ = po; }
         }
@@ -18401,8 +18427,10 @@ class cuda_backend final : public backend {
                             if (n_vram > 0) {
                                 const size_t ub = (size_t) n_vram * l.up_stride;
                                 const size_t db = (size_t) n_vram * l.dn_stride;
-                                NCCK(cudaMalloc(&l.up_vram_d, ub));
-                                NCCK(cudaMalloc(&l.dn_vram_d, db));
+                                const bool spare = promo_async_env() && n_vram < n_exp_;
+                                NCCK(cudaMalloc(&l.up_vram_d, ub + (spare ? (size_t) l.up_stride : 0u)));
+                                NCCK(cudaMalloc(&l.dn_vram_d, db + (spare ? (size_t) l.dn_stride : 0u)));
+                                if (spare) { l.spare_slot = (int32_t) n_vram; }
                                 if (vram_fill_direct(devs_[(size_t) di].runtime, l.up_vram_d, l.dn_vram_d, l.up_stride,
                                                      l.dn_stride, has_hot ? ord.data() : nullptr, n_vram, l.up_df,
                                                      l.up_file_off, l.dn_df, l.dn_file_off)) {
@@ -18427,7 +18455,7 @@ class cuda_backend final : public backend {
                                 l.n_vram_slots = n_vram;
                                 l.n_vram = n_vram;
                                 l.slot_eid.resize(n_vram);
-                                l.vram_slot_eid.resize(n_vram, -1);
+                                l.vram_slot_eid.resize(n_vram + (l.spare_slot >= 0 ? 1u : 0u), -1);
                                 for (uint32_t j = 0; j < n_vram; ++j) {
                                     const uint32_t e = ord[j];
                                     l.exp_tier[e] = 0;
@@ -21798,6 +21826,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        promo_stop_workers();
         if (net_ && !fake_) {
             try {
                 net::msg_head h;
@@ -23476,7 +23505,22 @@ class cuda_backend final : public backend {
         std::fprintf(stderr, "maya-nemochonk: split back (layers %u-%u of %u): connecting to %s\n", hp.split_lo,
                      hp.split_hi - 1, hp.split_total, hostport.c_str());
         std::fflush(stderr);
-        ch.connect_to(hostport);
+        // flash-local: MAYA_NC_SPLIT_CONNECT_WAIT=<s> keeps trying while the front is still loading (both sides can be
+        // started at once)
+        {
+            const char * cw = std::getenv("MAYA_NC_SPLIT_CONNECT_WAIT");
+            const int wait_s = cw ? std::max(0, std::atoi(cw)) : 0;
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+            for (;;) {
+                try {
+                    ch.connect_to(hostport);
+                    break;
+                } catch (const std::exception &) {
+                    if (std::chrono::steady_clock::now() >= t_end) { throw; }
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+            }
+        }
         net::hello_body mine = split_hello(), theirs;
         ch.recv_all(&theirs, sizeof(theirs));
         ch.send_all(&mine, sizeof(mine));
@@ -23733,6 +23777,272 @@ class cuda_backend final : public backend {
     uint64_t promote_tok_acc_ = 0;
     uint64_t promote_step_ = 0;
     size_t   promote_cursor_ = 0;
+    // flash-local: decode tuning of the hot cache (MAYA_NC_PROMO_LAYERS layers visited per step, default 1;
+    // MAYA_NC_PROMO_SWAPS swaps per visit, default 4) and the time spent swapping (printed at exit)
+    int      promo_layers_ = -1, promo_swaps_ = 4;
+    double   promo_ms_ = 0.0;
+    uint64_t promo_calls_ = 0, promo_swaps_mark_ = 0;
+
+    // ---- background hot cache (MAYA_NC_PROMO_ASYNC=1) ----
+    // A swap of layer l: (1) a worker copies the promoted expert from its RAM slot into the layer's spare VRAM slot while
+    // the step goes on (the RAM copy stays valid, the CPU still computes it); (2) at the end of a step the expert is
+    // switched to the VRAM slot and the victim (least decayed use count) is chosen; (3) a worker copies the victim from
+    // VRAM back into the freed RAM slot while the GPU may still use it; (4) at the end of a step the victim is switched
+    // to RAM and its VRAM slot becomes the spare. Only the switches touch the tables, between steps.
+    struct PromoJob {
+        LayerGpu * l = nullptr;
+        uint32_t in_eid = 0, out_eid = 0;
+        int32_t  rslot = -1, new_slot = -1, victim_slot = -1;
+        std::atomic<int> phase{0};   // 1 load queued, 2 loaded, 3 evict queued, 4 evicted, -1 failed
+    };
+    struct PromoWorker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<PromoJob *> q;
+        bool stop = false;
+        int runtime = 0;
+        cudaStream_t st = nullptr;
+        uint8_t * stage_up = nullptr;
+        uint8_t * stage_dn = nullptr;
+        std::atomic<int> busy{0};    // jobs queued or running
+    };
+    bool promo_async_ = false, promo_async_init_ = false, promo_async_dead_ = false;
+    std::vector<std::unique_ptr<PromoWorker>> promo_workers_;
+    std::vector<std::unique_ptr<PromoJob>> promo_jobs_;
+    float    promo_half_ = 128.0f, promo_ratio_ = 1.5f, promo_margin_ = 1.0f;
+    int      promo_queue_ = 2;
+    size_t   promo_chunk_ = (size_t) 1 << 20;
+    uint64_t promo_in_ = 0, promo_out_ = 0;
+
+    void promo_copy_chunks(PromoWorker & w, uint8_t * dst, const uint8_t * src, size_t n, cudaMemcpyKind kind, bool & ok) {
+        for (size_t o = 0; ok && o < n; o += promo_chunk_) {
+            const size_t c = std::min(promo_chunk_, n - o);
+            if (cudaMemcpyAsync(dst + o, src + o, c, kind, w.st) != cudaSuccess ||
+                cudaStreamSynchronize(w.st) != cudaSuccess) {
+                ok = false;
+            }
+        }
+    }
+
+    void promo_worker_loop(PromoWorker * wp) {
+        PromoWorker & w = *wp;
+        cudaSetDevice(w.runtime);
+        for (;;) {
+            PromoJob * j = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop || !w.q.empty(); });
+                if (w.q.empty()) { return; }
+                j = w.q.front();
+                w.q.pop_front();
+            }
+            LayerGpu & l = *j->l;
+            bool ok = true;
+            uint8_t * r_up = l.up_ram_parts[0] + (size_t) j->rslot * (size_t) l.up_stride;
+            uint8_t * r_dn = l.dn_ram_parts[0] + (size_t) j->rslot * (size_t) l.dn_stride;
+            const int ph = j->phase.load(std::memory_order_acquire);
+            if (ph == 1) {
+                const uint8_t * su = r_up;
+                const uint8_t * sd = r_dn;
+                if (!l.ram_registered) {
+                    std::memcpy(w.stage_up, r_up, (size_t) l.up_stride);
+                    std::memcpy(w.stage_dn, r_dn, (size_t) l.dn_stride);
+                    su = w.stage_up;
+                    sd = w.stage_dn;
+                }
+                for (cudaEvent_t ev : l.spare_ev) {
+                    if (ev && cudaStreamWaitEvent(w.st, ev, 0) != cudaSuccess) { ok = false; }
+                }
+                promo_copy_chunks(w, l.up_vram_d + (size_t) j->new_slot * l.up_stride, su, (size_t) l.up_stride,
+                                  cudaMemcpyHostToDevice, ok);
+                promo_copy_chunks(w, l.dn_vram_d + (size_t) j->new_slot * l.dn_stride, sd, (size_t) l.dn_stride,
+                                  cudaMemcpyHostToDevice, ok);
+                j->phase.store(ok ? 2 : -1, std::memory_order_release);
+            } else if (ph == 3) {
+                uint8_t * du = l.ram_registered ? r_up : w.stage_up;
+                uint8_t * dd = l.ram_registered ? r_dn : w.stage_dn;
+                promo_copy_chunks(w, du, l.up_vram_d + (size_t) j->victim_slot * l.up_stride, (size_t) l.up_stride,
+                                  cudaMemcpyDeviceToHost, ok);
+                promo_copy_chunks(w, dd, l.dn_vram_d + (size_t) j->victim_slot * l.dn_stride, (size_t) l.dn_stride,
+                                  cudaMemcpyDeviceToHost, ok);
+                if (ok && !l.ram_registered) {
+                    std::memcpy(r_up, w.stage_up, (size_t) l.up_stride);
+                    std::memcpy(r_dn, w.stage_dn, (size_t) l.dn_stride);
+                }
+                j->phase.store(ok ? 4 : -1, std::memory_order_release);
+            }
+            if (!ok) { (void) cudaGetLastError(); }
+            w.busy.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    void promo_enqueue(LayerGpu & l, PromoJob * j) {
+        PromoWorker & w = *promo_workers_[(size_t) l.di];
+        w.busy.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            w.q.push_back(j);
+        }
+        w.cv.notify_one();
+    }
+
+    void promo_stop_workers() {
+        for (auto & wp : promo_workers_) {
+            if (!wp) { continue; }
+            {
+                std::lock_guard<std::mutex> lk(wp->mu);
+                wp->stop = true;
+            }
+            wp->cv.notify_all();
+            if (wp->th.joinable()) { wp->th.join(); }
+            cudaSetDevice(wp->runtime);
+            if (wp->st) { cudaStreamDestroy(wp->st); wp->st = nullptr; }
+            if (wp->stage_up) { cudaFreeHost(wp->stage_up); wp->stage_up = nullptr; }
+            if (wp->stage_dn) { cudaFreeHost(wp->stage_dn); wp->stage_dn = nullptr; }
+        }
+        promo_workers_.clear();
+    }
+
+    void promo_upload_tables(LayerGpu & l) {
+        DevCtx & d = devs_[(size_t) l.di];
+        cudaSetDevice(d.runtime);
+        const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+        NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.up_table_d), l.up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+        NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+        if (l.exp_tier_d) { NCCK(cudaMemcpy(l.exp_tier_d, l.exp_tier.data(), (size_t) n_exp_, cudaMemcpyHostToDevice)); }
+    }
+
+    bool promo_async_setup() {
+        promo_async_init_ = true;
+        auto envf = [](const char * k, float def) { const char * v = std::getenv(k); return v && *v ? (float) std::atof(v) : def; };
+        promo_half_   = std::max(1.0f, envf("MAYA_NC_PROMO_HALF", 128.0f));
+        promo_ratio_  = std::max(1.0f, envf("MAYA_NC_PROMO_RATIO", 1.5f));
+        promo_margin_ = std::max(0.0f, envf("MAYA_NC_PROMO_MARGIN", 1.0f));
+        promo_queue_  = std::max(1, (int) envf("MAYA_NC_PROMO_QUEUE", 2.0f));
+        promo_chunk_  = (size_t) std::max(64.0f, envf("MAYA_NC_PROMO_CHUNK_KB", 1024.0f)) * 1024u;
+        size_t up_max = 0, dn_max = 0;
+        int n_layers_ok = 0;
+        const size_t total_l = layers_.size() + (mtp_ ? 1u : 0u);
+        for (size_t i = 0; i < total_l; ++i) {
+            LayerGpu & l = (i < layers_.size()) ? layers_[i] : mtp_layer_;
+            if (l.spare_slot < 0 || l.ram_n_parts != 1 || l.has_ssd || !l.up_table_d) { l.spare_slot = -1; continue; }
+            up_max = std::max(up_max, (size_t) l.up_stride);
+            dn_max = std::max(dn_max, (size_t) l.dn_stride);
+            l.promo_crf.assign(n_exp_, 0.0f);
+            if (l.exp_counts_h.size() < (size_t) n_exp_) { l.exp_counts_h.assign((size_t) n_exp_, 0u); }
+            cudaSetDevice(devs_[(size_t) l.di].runtime);
+            for (cudaEvent_t & ev : l.spare_ev) { NCCK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); }
+            ++n_layers_ok;
+        }
+        if (n_layers_ok == 0) { return false; }
+        promo_jobs_.resize(total_l);
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            auto w = std::make_unique<PromoWorker>();
+            w->runtime = devs_[di].runtime;
+            cudaSetDevice(w->runtime);
+            int lo = 0, hi = 0;
+            cudaDeviceGetStreamPriorityRange(&lo, &hi);
+            NCCK(cudaStreamCreateWithPriority(&w->st, cudaStreamNonBlocking, lo));
+            NCCK(cudaHostAlloc(reinterpret_cast<void **>(&w->stage_up), std::max<size_t>(up_max, 64), cudaHostAllocDefault));
+            NCCK(cudaHostAlloc(reinterpret_cast<void **>(&w->stage_dn), std::max<size_t>(dn_max, 64), cudaHostAllocDefault));
+            PromoWorker * wp = w.get();
+            w->th = std::thread([this, wp] { promo_worker_loop(wp); });
+            promo_workers_.push_back(std::move(w));
+        }
+        std::fprintf(stderr, "[maya-nc] background hot cache: %d layers, half-life %.0f tokens, ratio %.2f, margin %.2f, queue %d, chunk %zu KiB\n",
+                     n_layers_ok, (double) promo_half_, (double) promo_ratio_, (double) promo_margin_, promo_queue_,
+                     promo_chunk_ / 1024u);
+        return true;
+    }
+
+    void promo_async_step(int T) {
+        if (!promo_async_init_ && !promo_async_setup()) { promo_async_dead_ = true; return; }
+        const float decay = std::exp2(-(float) T / promo_half_);
+        const size_t total_l = layers_.size() + (mtp_ ? 1u : 0u);
+        for (size_t i = 0; i < total_l; ++i) {
+            LayerGpu & l = (i < layers_.size()) ? layers_[i] : mtp_layer_;
+            if (l.promo_crf.empty()) { continue; }
+            float * crf = l.promo_crf.data();
+            uint32_t * cnt = l.exp_counts_h.data();
+            for (uint32_t e = 0; e < n_exp_; ++e) {
+                crf[e] = crf[e] * decay + (float) cnt[e];
+                cnt[e] = 0u;
+            }
+            std::unique_ptr<PromoJob> & jp = promo_jobs_[i];
+            if (jp) {
+                PromoJob & j = *jp;
+                const int ph = j.phase.load(std::memory_order_acquire);
+                if (ph == 2) {
+                    // the promoted expert is in its VRAM slot: switch to it, pick the victim, send it back to RAM
+                    const uint32_t in = j.in_eid;
+                    uint32_t out = n_exp_;
+                    float best = 0.0f;
+                    for (uint32_t e = 0; e < n_exp_; ++e) {
+                        if (l.exp_tier[e] == 0u && e != in && (out == n_exp_ || crf[e] < best)) { out = e; best = crf[e]; }
+                    }
+                    const int32_t s = j.new_slot;
+                    l.exp_tier[in] = 0u; l.backing_tier[in] = 0u;
+                    l.ram_slot_of[in] = -1;
+                    l.vram_slot_of[in] = s; l.vram_slot_eid[(size_t) s] = (int32_t) in;
+                    l.up_ptrs_h[in] = l.up_vram_d + (size_t) s * l.up_stride;
+                    l.dn_ptrs_h[in] = l.dn_vram_d + (size_t) s * l.dn_stride;
+                    promo_upload_tables(l);
+                    ++promo_in_;
+                    if (out == n_exp_) { jp.reset(); continue; }   // (not reached: the layer has VRAM experts)
+                    j.out_eid = out;
+                    j.victim_slot = l.vram_slot_of[out];
+                    j.phase.store(3, std::memory_order_release);
+                    promo_enqueue(l, &j);
+                } else if (ph == 4) {
+                    // the victim is back in its RAM slot: switch to it, its VRAM slot is the new spare
+                    const uint32_t out = j.out_eid;
+                    l.exp_tier[out] = 1u; l.backing_tier[out] = 1u;
+                    l.ram_slot_of[out] = j.rslot;
+                    if ((size_t) j.rslot < l.ram_slot_eid.size()) { l.ram_slot_eid[(size_t) j.rslot] = out; }
+                    l.vram_slot_of[out] = -1;
+                    l.vram_slot_eid[(size_t) j.victim_slot] = -1;
+                    l.up_ptrs_h[out] = nullptr;
+                    l.dn_ptrs_h[out] = nullptr;
+                    promo_upload_tables(l);
+                    DevCtx & d = devs_[(size_t) l.di];
+                    NCCK(cudaEventRecord(l.spare_ev[0], 0));
+                    NCCK(cudaEventRecord(l.spare_ev[1], d.stream));
+                    l.spare_slot = j.victim_slot;
+                    ++promo_out_;
+                    ++exp_swaps_;
+                    jp.reset();
+                } else if (ph == -1) {
+                    std::fprintf(stderr, "[maya-nc] background hot cache: a copy failed (layer %u), stopped\n", l.layer_idx);
+                    promo_async_dead_ = true;
+                    return;
+                }
+                continue;
+            }
+            // no swap in flight: promote the RAM expert with the highest decayed use count if it beats the coldest
+            // VRAM expert clearly
+            PromoWorker & w = *promo_workers_[(size_t) l.di];
+            if (w.busy.load(std::memory_order_acquire) >= promo_queue_ || l.spare_slot < 0) { continue; }
+            uint32_t in = n_exp_, cold = n_exp_;
+            float hi = 0.0f, lo = 0.0f;
+            for (uint32_t e = 0; e < n_exp_; ++e) {
+                if (l.exp_tier[e] == 0u) {
+                    if (cold == n_exp_ || crf[e] < lo) { cold = e; lo = crf[e]; }
+                } else if (l.exp_tier[e] == 1u && l.ram_slot_of[e] >= 0) {
+                    if (crf[e] > hi) { in = e; hi = crf[e]; }
+                }
+            }
+            if (in == n_exp_ || cold == n_exp_ || !(hi > lo * promo_ratio_ + promo_margin_)) { continue; }
+            jp = std::make_unique<PromoJob>();
+            jp->l = &l;
+            jp->in_eid = in;
+            jp->rslot = l.ram_slot_of[in];
+            jp->new_slot = l.spare_slot;
+            l.spare_slot = -1;
+            jp->phase.store(1, std::memory_order_release);
+            promo_enqueue(l, jp.get());
+        }
+    }
     uint64_t host_vram_hits_ = 0;
     uint64_t host_vram_lookups_ = 0;
     uint64_t host_ram_hits_ = 0;
@@ -24450,6 +24760,9 @@ class cuda_backend final : public backend {
     std::vector<uint32_t> hot_order_;
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
+    // flash-local: MAYA_NC_ROUTE_TRACE=path writes the experts chosen per layer and step (tools/nemochonk/route_sim.py)
+    FILE * route_trace_ = nullptr;
+    std::vector<uint8_t> route_trace_seen_;
     uint64_t ssd_lookups_ = 0, ssd_hits_ = 0;
     uint64_t flow_moe_calls_ = 0, flow_vram_exps_ = 0, flow_cpu_exps_ = 0, flow_staged_exps_ = 0, flow_skipped_exps_ = 0;
     std::vector<int> layer_dev_;
@@ -26813,6 +27126,28 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    // record: i32 layer, i32 device, i32 T, i32 kind (0 = decode/verify, 1 = prompt), then T*k i32 ids;
+    // the first record of a layer is preceded by: i32 -1, i32 layer, i32 device, u64 bytes of one expert (up + down),
+    // u8 tier of each expert (0 VRAM, 1 RAM, 2 SSD)
+    void route_trace_write(const LayerGpu & l, int T, const int32_t * ids, int kind) {
+        if (route_trace_ == nullptr || ids == nullptr) { return; }
+        const uint32_t li = l.layer_idx;
+        if (route_trace_seen_.size() <= li) { route_trace_seen_.resize((size_t) li + 1u, 0); }
+        if (!route_trace_seen_[li]) {
+            route_trace_seen_[li] = 1;
+            const int32_t h[3] = {-1, (int32_t) li, (int32_t) l.di};
+            std::fwrite(h, sizeof(int32_t), 3, route_trace_);
+            const uint64_t eb = l.up_stride + l.dn_stride;
+            std::fwrite(&eb, sizeof(uint64_t), 1, route_trace_);
+            std::vector<uint8_t> tiers(n_exp_, 0);
+            for (uint32_t e = 0; e < n_exp_ && e < l.exp_tier.size(); ++e) { tiers[e] = l.exp_tier[e]; }
+            std::fwrite(tiers.data(), 1, tiers.size(), route_trace_);
+        }
+        const int32_t r[4] = {(int32_t) li, (int32_t) l.di, T, kind};
+        std::fwrite(r, sizeof(int32_t), 4, route_trace_);
+        std::fwrite(ids, sizeof(int32_t), (size_t) T * (size_t) k_, route_trace_);
+    }
+
     void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
         if (!l.has_ssd) { return; }
         DevCtx & d = devs_[(size_t) l.di];
@@ -27522,6 +27857,7 @@ class cuda_backend final : public backend {
             }
         }
 
+        route_trace_write(l, T, rids_h, 0);
         auto is_cpu_exp = [&](int32_t eid) -> bool {
             const uint8_t tr = l.exp_tier[(size_t) eid];
             return (tr == 1) || (cpu_moe_tier2_ && tr == 2);
@@ -28152,6 +28488,7 @@ class cuda_backend final : public backend {
             // so a profile could not be built by teacher forcing on the split, which has no SSD layers)
             const size_t pc_base = (!l.has_ssd && ((size_t) l.layer_idx + 1u) * (size_t) n_exp_ <= exp_counts_.size())
                                        ? (size_t) l.layer_idx * (size_t) n_exp_ : (size_t) -1;
+            route_trace_write(l, T, h_moe_ids_, 1);
             for (int p = 0; p < n_pairs; ++p) {
                 const int32_t eid = h_moe_ids_[p];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
@@ -33770,6 +34107,19 @@ class cuda_backend final : public backend {
 
     void maybe_promote_experts(int T) {
         if (!promote_enabled_ || tp_) { return; }
+        if (!promo_async_init_) { promo_async_ = promo_async_env(); }
+        if (promo_async_) {
+            if (promo_async_dead_ || T >= 16) { return; }
+            const auto t0 = std::chrono::steady_clock::now();
+            promo_async_step(T);
+            promo_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if ((++promo_calls_ & 0x3FFu) == 0u) {
+                std::fprintf(stderr, "[maya-nc] background hot cache: %llu steps, %llu in / %llu out, %.2f ms/step on the host\n",
+                             (unsigned long long) promo_calls_, (unsigned long long) promo_in_,
+                             (unsigned long long) promo_out_, promo_ms_ / (double) promo_calls_);
+            }
+            return;
+        }
         // Prefill chunks (T >= 16): warm all layers immediately so decode begins with hot experts in VRAM.
         if (T >= 16) {
             ++promote_step_;
@@ -33786,11 +34136,21 @@ class cuda_backend final : public backend {
             if (mtp_) { promote_layer(mtp_layer_, max_swaps); }
             return;
         }
+        if (promo_layers_ < 0) {
+            const char * pl = std::getenv("MAYA_NC_PROMO_LAYERS");
+            const char * ps = std::getenv("MAYA_NC_PROMO_SWAPS");
+            promo_layers_ = std::max(1, pl ? std::atoi(pl) : 1);
+            promo_swaps_  = std::max(1, ps ? std::atoi(ps) : 4);
+            std::fprintf(stderr, "[maya-nc] hot cache: %d layer(s) per step, up to %d swaps each\n", promo_layers_, promo_swaps_);
+        }
+        const auto promo_t0 = std::chrono::steady_clock::now();
+        ++promo_calls_;
         // Decode (T < 16): visit 1 hybrid MoE layer per call (step-uniform across T=1 and T>1 so
         // draft_policy's verify_ms(T) vs verify_ms(1) comparison is completely unbiased).
         // Zero GPU syncs unless the visited layer actually has experts to swap!
         const size_t total_l = layers_.size() + (mtp_ ? 1u : 0u);
         if (total_l == 0) { return; }
+        int visited = 0;
         for (size_t step_i = 0; step_i < total_l; ++step_i) {
             const size_t idx = promote_cursor_;
             promote_cursor_ = (promote_cursor_ + 1u) % total_l;
@@ -33799,8 +34159,15 @@ class cuda_backend final : public backend {
             if (l.ffn != ffn_kind::moe || l.n_vram_slots == 0 || l.n_vram_slots >= n_exp_ || !l.exp_counts_d) {
                 continue;
             }
-            promote_layer(l, 4);
-            break;
+            promote_layer(l, promo_swaps_);
+            if (++visited >= promo_layers_) { break; }
+        }
+        promo_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - promo_t0).count();
+        if ((promo_calls_ & 0x3FFu) == 0u) {
+            std::fprintf(stderr, "[maya-nc] hot cache: %llu steps, %llu swaps, %.1f ms swapping (%.2f ms/step), last 1024 steps %llu swaps\n",
+                         (unsigned long long) promo_calls_, (unsigned long long) exp_swaps_, promo_ms_,
+                         promo_ms_ / (double) promo_calls_, (unsigned long long) (exp_swaps_ - promo_swaps_mark_));
+            promo_swaps_mark_ = exp_swaps_;
         }
     }
 };
